@@ -1,0 +1,9 @@
+[package]
+name = "agon-cli"
+version = "0.1.0"
+edition = "2021"
+
+[dependencies]
+anyhow = "1.0.102"
+agon-core = { version = "0.1.0", path = "../agon-core" }
+tokio = { version = "1.52.3", features = ["rt-multi-thread", "macros"] }

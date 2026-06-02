@@ -1,0 +1,13 @@
+/target
+/.quorum
+/runs
+*.log
+.env
+.DS_Store
+
+# Local-only planning notes — not pushed
+/SPEC.md
+/DECISIONS.md
+/RESEARCH.md
+/CLAUDE.md
+/AGENTS.md

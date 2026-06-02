@@ -1,0 +1,80 @@
+use anyhow::{Context, Result};
+use serde::{Deserialize, Serialize};
+
+const OLLAMA_CHAT_URL: &str = "http://localhost:11434/api/chat";
+
+#[derive(Serialize)]
+struct ChatRequest<'a> {
+    model: &'a str,
+    messages: Vec<Message<'a>>,
+    stream: bool,
+}
+
+#[derive(Serialize)]
+struct Message<'a> {
+    role: &'a str,
+    content: &'a str,
+}
+
+#[derive(Deserialize)]
+struct ChatResponse {
+    message: ResponseMessage,
+}
+
+#[derive(Deserialize)]
+struct ResponseMessage {
+    content: String,
+}
+
+/// Send a single prompt to a local Ollama model and return the reply text.
+///
+/// `stream: false` makes Ollama answer with one JSON object instead of a token
+/// stream — the simplest shape to start from. We'll switch to streaming later,
+/// once agents need to report progress live.
+pub async fn chat_once(model: &str, prompt: &str) -> Result<String> {
+    let request = ChatRequest {
+        model,
+        messages: vec![Message {
+            role: "user",
+            content: prompt,
+        }],
+        stream: false,
+    };
+
+    let response = reqwest::Client::new()
+        .post(OLLAMA_CHAT_URL)
+        .json(&request)
+        .send()
+        .await
+        .context("could not reach Ollama at localhost:11434 — is `ollama serve` running?")?
+        .error_for_status()
+        .context("Ollama returned an error status (is the model pulled?)")?
+        .json::<ChatResponse>()
+        .await
+        .context("Ollama reply did not match the expected JSON shape")?;
+
+    Ok(response.message.content)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn request_serializes_to_ollama_shape() {
+        let request = ChatRequest {
+            model: "qwen2.5:7b",
+            messages: vec![Message {
+                role: "user",
+                content: "hi",
+            }],
+            stream: false,
+        };
+        let json = serde_json::to_value(&request).unwrap();
+
+        assert_eq!(json["model"], "qwen2.5:7b");
+        assert_eq!(json["messages"][0]["role"], "user");
+        assert_eq!(json["messages"][0]["content"], "hi");
+        assert_eq!(json["stream"], false);
+    }
+}
