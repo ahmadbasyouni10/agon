@@ -1,0 +1,260 @@
+//! The Judge — test-execution-first scoring (CLAUDE.md: an LLM never overrides
+//! a hard test result).
+//!
+//! The judge answers one question per contender: *run the repo's real test
+//! command in this agent's worktree — what happened?* Scores are then compared
+//! with a strict, published ordering, so a verdict is reproducible and
+//! explainable, never "the AI liked this one better".
+
+use std::cmp::Ordering;
+use std::path::Path;
+use std::process::Stdio;
+use std::time::Duration;
+
+use anyhow::{Context, Result};
+use tokio::process::Command;
+
+/// The result of running the test command once in one worktree.
+#[derive(Debug)]
+pub struct TestReport {
+    /// Did the command exit 0? This is the universal signal that works for any
+    /// test runner, even ones we can't parse.
+    pub exit_ok: bool,
+    /// Parsed `(passed, failed)` counts when the output format is one we
+    /// understand (currently cargo; pytest is Exercise 1 in LEARN.md).
+    pub counts: Option<(u32, u32)>,
+    /// Last chunk of output — the evidence quoted in verdicts and (in Phase 4)
+    /// fed back into the next generation's prompts.
+    pub tail: String,
+    pub duration: Duration,
+}
+
+/// Run `test_cmd` (a shell command, e.g. `cargo test` or `sh check.sh`) inside
+/// `workdir` with a hard timeout.
+pub async fn run_tests(test_cmd: &str, workdir: &Path, timeout: Duration) -> Result<TestReport> {
+    let started = std::time::Instant::now();
+    let child = Command::new("sh")
+        .args(["-c", test_cmd])
+        .current_dir(workdir)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .kill_on_drop(true)
+        .spawn()
+        .with_context(|| format!("could not spawn test command: {test_cmd}"))?;
+
+    let output = match tokio::time::timeout(timeout, child.wait_with_output()).await {
+        // A test suite that never finishes is a failing test suite.
+        Err(_elapsed) => {
+            return Ok(TestReport {
+                exit_ok: false,
+                counts: None,
+                tail: format!("test command timed out after {timeout:?}"),
+                duration: started.elapsed(),
+            })
+        }
+        Ok(output) => output.context("failed waiting for the test command")?,
+    };
+
+    let mut combined = String::from_utf8_lossy(&output.stdout).into_owned();
+    combined.push_str(&String::from_utf8_lossy(&output.stderr));
+
+    Ok(TestReport {
+        exit_ok: output.status.success(),
+        counts: parse_cargo_counts(&combined),
+        tail: crate::agent::tail_of(&combined, 2000),
+        duration: started.elapsed(),
+    })
+}
+
+/// Pull `(passed, failed)` totals out of `cargo test` output.
+///
+/// Cargo prints one summary line per test target, e.g.
+/// `test result: ok. 2 passed; 0 failed; 0 ignored; ...` — a workspace run
+/// prints several (lib tests, integration tests, doc-tests), so we SUM them.
+/// Returns `None` if no such line exists (not a cargo project).
+pub fn parse_cargo_counts(output: &str) -> Option<(u32, u32)> {
+    let mut totals: Option<(u32, u32)> = None;
+    for line in output.lines() {
+        let Some(rest) = line.trim().strip_prefix("test result:") else {
+            continue;
+        };
+        let (Some(passed), Some(failed)) =
+            (labeled_count(rest, "passed"), labeled_count(rest, "failed"))
+        else {
+            continue;
+        };
+        let (p, f) = totals.unwrap_or((0, 0));
+        totals = Some((p + passed, f + failed));
+    }
+    totals
+}
+
+/// Find the number immediately before `label` in a line like
+/// `ok. 2 passed; 0 failed; 0 ignored`.
+///
+/// Token-based (split on whitespace, trim `;`/`.`) instead of a regex: fewer
+/// dependencies, and you can unit-test every edge in your head.
+fn labeled_count(s: &str, label: &str) -> Option<u32> {
+    let tokens: Vec<&str> = s.split_whitespace().collect();
+    tokens.windows(2).find_map(|pair| {
+        let value = pair[0];
+        let name = pair[1].trim_end_matches([';', '.', ',']);
+        (name == label).then(|| value.parse().ok()).flatten()
+    })
+}
+
+/// Everything the ranking needs to know about one contender's attempt.
+///
+/// Field order mirrors judging priority — see `cmp_scores`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Score {
+    /// Tier 0: the agent actually produced an attempt (didn't crash/time out).
+    pub attempted: bool,
+    /// Tier 1: the test command exited 0 in its worktree. THE headline result.
+    pub green: bool,
+    /// Tier 2: parsed test counts, when available.
+    pub passed: u32,
+    pub failed: u32,
+    /// Tier 3: total changed lines (added + removed). Smaller is better —
+    /// a surgical fix beats a rewrite that happens to pass.
+    pub diff_lines: u64,
+    /// Tier 4: wall-clock milliseconds. Final tie-breaker only.
+    pub duration_ms: u128,
+}
+
+/// The published ranking function. Strict priority order, no weights to argue
+/// about: attempted > green > fewer failed > more passed > smaller diff > faster.
+///
+/// Returns `Ordering::Less` when `a` is BETTER than `b` (so `sort_by` puts the
+/// best contender first). Manual `impl` instead of `#[derive(Ord)]` because
+/// half the fields rank descending and half ascending.
+pub fn cmp_scores(a: &Score, b: &Score) -> Ordering {
+    b.attempted
+        .cmp(&a.attempted) // true first
+        .then(b.green.cmp(&a.green)) // green first
+        .then(a.failed.cmp(&b.failed)) // fewer failures first
+        .then(b.passed.cmp(&a.passed)) // more passes first
+        .then(a.diff_lines.cmp(&b.diff_lines)) // smaller diff first
+        .then(a.duration_ms.cmp(&b.duration_ms)) // faster first
+}
+
+/// One line a human can read to know why this contender ranked where it did.
+pub fn explain(score: &Score) -> String {
+    if !score.attempted {
+        return "did not produce an attempt (crashed or timed out)".to_string();
+    }
+    let tests = match (score.green, score.passed + score.failed) {
+        (true, 0) => "tests GREEN".to_string(),
+        (true, _) => format!("tests GREEN ({} passed)", score.passed),
+        (false, 0) => "tests RED".to_string(),
+        (false, _) => format!(
+            "tests RED ({} passed, {} failed)",
+            score.passed, score.failed
+        ),
+    };
+    format!(
+        "{tests} · {} changed lines · {:.1}s",
+        score.diff_lines,
+        score.duration_ms as f64 / 1000.0
+    )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const CARGO_OUTPUT: &str = "\
+running 2 tests
+test tests::a ... ok
+test tests::b ... ok
+
+test result: ok. 2 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.11s
+
+   Doc-tests agon_core
+
+running 0 tests
+
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+";
+
+    #[test]
+    fn sums_cargo_summary_lines_across_targets() {
+        assert_eq!(parse_cargo_counts(CARGO_OUTPUT), Some((2, 0)));
+    }
+
+    #[test]
+    fn non_cargo_output_parses_to_none() {
+        assert_eq!(parse_cargo_counts("all good, trust me"), None);
+    }
+
+    fn base_score() -> Score {
+        Score {
+            attempted: true,
+            green: true,
+            passed: 2,
+            failed: 0,
+            diff_lines: 10,
+            duration_ms: 5_000,
+        }
+    }
+
+    #[test]
+    fn ranking_priority_is_strict() {
+        let green = base_score();
+
+        // RED with more passes still loses to GREEN.
+        let red = Score {
+            green: false,
+            passed: 50,
+            failed: 1,
+            ..base_score()
+        };
+        assert_eq!(cmp_scores(&green, &red), Ordering::Less);
+
+        // Both green: the smaller diff wins even if slower.
+        let surgical = Score {
+            diff_lines: 2,
+            duration_ms: 60_000,
+            ..base_score()
+        };
+        let rewrite = Score {
+            diff_lines: 500,
+            duration_ms: 1_000,
+            ..base_score()
+        };
+        assert_eq!(cmp_scores(&surgical, &rewrite), Ordering::Less);
+
+        // Not attempting at all ranks below everything.
+        let ghost = Score {
+            attempted: false,
+            ..base_score()
+        };
+        assert_eq!(cmp_scores(&red, &ghost), Ordering::Less);
+    }
+
+    #[tokio::test]
+    async fn run_tests_reports_green_and_red() {
+        let tmp = tempfile::tempdir().unwrap();
+        let ok = run_tests("exit 0", tmp.path(), Duration::from_secs(5))
+            .await
+            .unwrap();
+        assert!(ok.exit_ok);
+
+        let bad = run_tests("echo boom; exit 1", tmp.path(), Duration::from_secs(5))
+            .await
+            .unwrap();
+        assert!(!bad.exit_ok);
+        assert!(bad.tail.contains("boom"));
+    }
+
+    #[tokio::test]
+    async fn hanging_test_command_times_out_as_red() {
+        let tmp = tempfile::tempdir().unwrap();
+        let report = run_tests("sleep 30", tmp.path(), Duration::from_millis(300))
+            .await
+            .unwrap();
+        assert!(!report.exit_ok);
+        assert!(report.tail.contains("timed out"));
+    }
+}
