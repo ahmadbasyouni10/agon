@@ -1,0 +1,15 @@
+{
+  "name": "agon",
+  "description": "Agon — race AI coding agents on one task, judged by your real test suite.",
+  "owner": {
+    "name": "Ahmad Basyouni"
+  },
+  "plugins": [
+    {
+      "name": "agon",
+      "source": ".",
+      "description": "Race AI coding agents on one task; your tests pick the winner. Includes the /agon skill.",
+      "version": "0.1.0"
+    }
+  ]
+}

@@ -1,0 +1,12 @@
+{
+  "name": "agon",
+  "description": "Race AI coding agents on one task; your test suite picks the winner, losers feed the next generation. Bundles the /agon skill that drives the agon CLI.",
+  "version": "0.1.0",
+  "author": {
+    "name": "Ahmad Basyouni"
+  },
+  "homepage": "https://github.com/ahmadbasyouni10/agon",
+  "repository": "github.com/ahmadbasyouni10/agon",
+  "license": "MIT",
+  "keywords": ["coding-agent", "rust", "tui", "evolutionary", "test-driven", "ollama", "claude"]
+}

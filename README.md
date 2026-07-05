@@ -48,13 +48,26 @@ does: **which model actually wins on *your* codebase.**
 ## Install & first run
 
 ```sh
-cargo install --path crates/agon-cli     # installs the `agon` binary
+cargo install --git https://github.com/ahmadbasyouni10/agon agon-cli
 cd your-project
 agon init                                # detects your test command → .agon.toml
 agon race "make the flaky auth test pass"
 ```
 
 Zero-setup proof it works (no AI calls, ~5 seconds): `agon demo-race`.
+
+## Use it from Claude Code (the `/agon` skill)
+
+Agon ships as a Claude Code plugin — install it and type `/agon` in any repo to
+have Claude drive races for you, keeping context across rounds:
+
+```
+/plugin marketplace add ahmadbasyouni10/agon
+/plugin install agon@agon
+```
+
+Then, in a repo: `/agon fix the failing test in src/parse.rs`. (The skill calls
+the `agon` binary, so `cargo install` it first — see above.)
 
 ## The judge (published, deterministic)
 
