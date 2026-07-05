@@ -14,3 +14,7 @@ serde_json = "1.0.150"
 serde = { version = "1.0.228", features = ["derive"] }
 ratatui = "0.30.2"
 crossterm = "0.29.0"
+
+[[bin]]
+name = "agon"
+path = "src/main.rs"

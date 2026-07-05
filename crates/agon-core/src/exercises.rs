@@ -47,7 +47,12 @@ pub fn is_sensitive_env_var(name: &str) -> bool {
     todo!("Exercise 2 — see LEARN.md §6.2")
 }
 
-/// EXERCISE 3 — the rematch prompt (difficulty: medium; this IS Phase 4's seed)
+/// EXERCISE 3 — the rematch prompt (difficulty: medium)
+///
+/// UPDATE: Phase 4 got built and needed a working prompt, so a reference
+/// implementation now exists in `feedback.rs`. DO NOT read it first. Write
+/// yours here, make the tests pass, THEN diff against `feedback::rematch_prompt`
+/// — if yours reads better, swap it into the loop and rerun the evolve tests.
 ///
 /// The evolutionary loop needs a prompt that tells the next generation what
 /// the best attempt so far was and where it still fails. Build it from parts:
