@@ -138,6 +138,14 @@ async fn main() -> Result<()> {
                 .map(AgentSpec::parse)
                 .collect::<Result<Vec<_>>>()?;
             anyhow::ensure!(!agents.is_empty(), "no agents specified");
+            // Duplicate agent NAMES corrupt everything downstream: two verdicts
+            // with the same label, an agent that plays itself in the ratings,
+            // and colliding rows in the TUI. Reject them with a clear message.
+            ensure_unique_agent_names(&agents)?;
+            // Friendly preflight: a clear message for "not a git repo / no
+            // commits", and a heads-up when the working tree is dirty (agon
+            // races against HEAD, so uncommitted changes are invisible).
+            preflight_repo(&repo)?;
             let cfg = RaceConfig {
                 task: task.clone(),
                 agents,
@@ -425,6 +433,62 @@ fn record_ratings(repo: &std::path::Path, outcome: &RaceOutcome) -> Result<()> {
 /// Only the fixed-form provider agents are rated; custom scratch agents aren't.
 fn is_rateable_agent(name: &str) -> bool {
     name == "claude" || name == "codex" || name.starts_with("ollama:")
+}
+
+/// Reject two agents sharing a display name — they'd collide in verdicts,
+/// ratings, and the TUI. (Two of the SAME model is fine via distinct names,
+/// e.g. `custom:claude-a=...,custom:claude-b=...`.)
+fn ensure_unique_agent_names(agents: &[AgentSpec]) -> Result<()> {
+    let mut seen = std::collections::HashSet::new();
+    for spec in agents {
+        let name = spec.name();
+        anyhow::ensure!(
+            seen.insert(name.clone()),
+            "two agents share the name {name:?} — give each a distinct name \
+             (e.g. custom:{name}-1=…, custom:{name}-2=…)"
+        );
+    }
+    Ok(())
+}
+
+/// Fail early with a friendly message if the repo can't be raced, and warn on a
+/// dirty working tree (agon races HEAD, so uncommitted changes are unseen).
+fn preflight_repo(repo: &std::path::Path) -> Result<()> {
+    let git = |args: &[&str]| {
+        std::process::Command::new("git")
+            .current_dir(repo)
+            .args(args)
+            .output()
+    };
+    // Is it a git repo at all?
+    let is_repo = git(&["rev-parse", "--is-inside-work-tree"])
+        .map(|o| o.status.success())
+        .unwrap_or(false);
+    anyhow::ensure!(
+        is_repo,
+        "{} is not a git repository — agon races against git history. \
+         Run `git init` and make a commit first.",
+        repo.display()
+    );
+    // Does it have at least one commit?
+    let has_head = git(&["rev-parse", "HEAD"])
+        .map(|o| o.status.success())
+        .unwrap_or(false);
+    anyhow::ensure!(
+        has_head,
+        "this repo has no commits yet — make an initial commit before racing \
+         (agents branch from HEAD)."
+    );
+    // Dirty tree? Warn, don't block.
+    if let Ok(out) = git(&["status", "--porcelain"]) {
+        if !out.stdout.is_empty() {
+            eprintln!(
+                "note: your working tree has uncommitted changes. agon races against \
+                 the last commit (HEAD), so those changes are NOT seen by the agents."
+            );
+        }
+    }
+    Ok(())
 }
 
 /// A stable identity for a repo (its canonical path), used as the ratings key.
