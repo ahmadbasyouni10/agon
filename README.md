@@ -1,5 +1,8 @@
 # agon
 
+[![ci](https://github.com/ahmadbasyouni10/agon/actions/workflows/ci.yml/badge.svg)](https://github.com/ahmadbasyouni10/agon/actions/workflows/ci.yml)
+[![license: MIT](https://img.shields.io/badge/license-MIT-blue.svg)](LICENSE)
+
 **Race AI coding agents on one task. Your test suite picks the winner. Losers
 feed the next generation.**
 
@@ -50,11 +53,25 @@ does: **which model actually wins on *your* codebase.**
 ```sh
 cargo install --git https://github.com/ahmadbasyouni10/agon agon-cli
 cd your-project
-agon init                                # detects your test command → .agon.toml
-agon race "make the flaky auth test pass"
+agon doctor                              # check git/claude/ollama are ready
+agon fix                                 # zero-config: fix whatever's failing
 ```
 
 Zero-setup proof it works (no AI calls, ~5 seconds): `agon demo-race`.
+
+## Commands
+
+| command | what it does |
+|---|---|
+| `agon fix` | **the daily driver** — finds the failing test, races agents, hands you the patch. Zero config. |
+| `agon race "<task>"` | race agents on an explicit task; `--rounds N` for the evolutionary loop |
+| `agon tdd "build X"` | greenfield: an agent writes acceptance tests first, then agents race to pass them |
+| `agon verify` | red-team: agents compete to *break* your code with a failing test |
+| `agon bench --tasks f` | benchmark models on a gauntlet across THIS repo → report card |
+| `agon leaderboard` | which model actually wins on this repo (per-repo Elo) |
+| `agon init` · `agon doctor` · `agon clean` | detect config · preflight check · sweep after a crash |
+
+Add `--tui` to `race` for the full-screen cockpit; `--json` to anything for scripts.
 
 ## Use it from Claude Code (the `/agon` skill)
 
@@ -96,6 +113,35 @@ clean change, no bloat, match repo style) — fairness requires identical briefs
 
 `ANTHROPIC_API_KEY`/`OPENAI_API_KEY` are scrubbed from every agent process, so
 a stray key can never silently switch a subscription CLI to pay-as-you-go.
+
+### Personas — the same model, different strategies
+
+Append `@persona` to make one model compete against itself under different
+strategies, each with its own name and rating:
+
+```sh
+agon race "fix the parser" --agents claude@surgical,claude@bold,claude@test-first
+```
+
+Built-in personas: `surgical` (smallest clean change), `bold` (root-cause
+refactor), `test-first` (write a test, then fix), `cautious` (minimal, low-risk).
+Which strategy wins on *your* code becomes leaderboard data.
+
+## Modes beyond fixing tests
+
+The engine is the same race + deterministic judge; the framing changes:
+
+- **`agon tdd "build a rate limiter"`** — no tests yet? An agent writes the
+  acceptance tests first (they must fail), then agents race to pass them.
+  `--apply` writes both the tests and the winning implementation.
+- **`agon verify`** — inverts the game: every agent tries to *break* your code
+  by writing a test that fails against it. The cleanest exploit wins; if none
+  break it, your code held up. Requires a green baseline.
+- **`agon race --synthesize`** — after the race, a synthesizer agent merges the
+  best ideas from every attempt into one patch, kept only if the judge says it
+  beats the winner (mixture-of-agents for code).
+- **`agon bench --tasks bench.txt`** — race a gauntlet of tasks across your
+  agents and get a report card: which model wins on *this* repo.
 
 ## Interfaces
 
@@ -150,7 +196,8 @@ frontends (`agon-cli`) are separate crates joined only by an event channel.
 
 ## Status
 
-Active. All core phases are built: worktree isolation,
-agents, judge, parallel race, evolutionary loop, config/init/JSON/history,
-Elo leaderboard, TUI cockpit. Coming: OpenSkill ratings, AI quality rubric on
-exact ties (subscription/local only), flaky-test rerun, release binaries.
+Active. Built: worktree isolation, agents + personas, deterministic judge,
+parallel race, evolutionary loop, the daily `fix`/`clean`/`doctor` commands,
+four modes (synthesis, tdd, verify, bench), per-repo Elo leaderboard, config/
+init/JSON/history, the World-Cup TUI cockpit, Ctrl-C-safe process reaping, and
+CI. Coming: OpenSkill ratings, `stream-json` cost capture, MCP server mode.

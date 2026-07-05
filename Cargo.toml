@@ -1,3 +1,15 @@
 [workspace]
 resolver = "2"
 members = ["crates/agon-core", "crates/agon-cli"]
+
+# Shared metadata every crate inherits (keeps `cargo publish` happy and the
+# two crates in lockstep).
+[workspace.package]
+version = "0.1.0"
+edition = "2021"
+license = "MIT"
+description = "Race AI coding agents on one task; your test suite picks the winner."
+repository = "https://github.com/ahmadbasyouni10/agon"
+homepage = "https://github.com/ahmadbasyouni10/agon"
+keywords = ["ai", "coding-agent", "tui", "evolutionary", "test-driven"]
+categories = ["command-line-utilities", "development-tools"]
