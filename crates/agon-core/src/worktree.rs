@@ -81,14 +81,16 @@ impl Drop for WorktreeGuard {
         // the blocking std::process here and only log on failure. The Tokio
         // `Command` can't be awaited from inside `drop`.
         cleanup(&self.repo, &self.worktree_path, &self.branch);
-        // Normal cleanup done — drop it from the emergency registry so a later
-        // Ctrl-C doesn't try to remove an already-gone worktree.
+        // cleanup() talks to git: removes the directory + branch (git's real
+        // worktree). unregister_worktree() only clears agon's in memory
+        // Ctrl-C list (cleanup.rs) so reap_all() won't retry an already gone
+        // worktree. prune() at race startup is separate, it fixes git's own
+        // stale bookkeeping, not agon's list.
         crate::cleanup::unregister_worktree(&self.worktree_path);
     }
 }
 
-/// Best-effort removal of a worktree and its branch.
-///
+/// Best effort removal of a worktree and its branch.
 /// Used by `Drop` and to sweep leftovers from a previous crashed run. Errors are
 /// deliberately ignored: if the worktree is already gone there's nothing to do.
 pub fn cleanup(repo: &Path, worktree_path: &Path, branch: &str) {
@@ -147,8 +149,8 @@ pub async fn prune(repo: &Path) -> Result<()> {
 
 /// What an agent changed in its worktree, relative to the shared base commit.
 pub struct DiffStats {
-    /// Added + removed lines across all files — the "how invasive was this
-    /// fix" number the judge uses as a tie-breaker.
+    /// Added + removed lines across all files, answer how invasive was this
+    /// number the judge uses as a tie breaker.
     pub changed_lines: u64,
     /// The full patch (`git diff` text). This is the actual product of a race:
     /// the winner's patch is what the user applies to their real checkout.
@@ -156,10 +158,9 @@ pub struct DiffStats {
 }
 
 /// Measure everything the agent did in `workdir` since `base`.
-///
 /// We `git add -A` first: brand-new files an agent created are invisible to
 /// `git diff` until they're tracked, and "the fix was a new file" is common.
-/// Staging inside a throwaway worktree is harmless — the branch dies with it.
+/// Staging inside a throwaway worktree is harmless, the branch dies with it.
 pub async fn diff_stats(workdir: &Path, base: &str) -> Result<DiffStats> {
     let add = Command::new("git")
         .current_dir(workdir)
@@ -174,7 +175,7 @@ pub async fn diff_stats(workdir: &Path, base: &str) -> Result<DiffStats> {
         );
     }
 
-    // --numstat prints "added<TAB>removed<TAB>path" per file — trivially
+    // --numstat prints "added<TAB>removed<TAB>path" per file
     // machine-readable, unlike the human-oriented --stat.
     let numstat = Command::new("git")
         .current_dir(workdir)
@@ -210,7 +211,7 @@ pub async fn diff_stats(workdir: &Path, base: &str) -> Result<DiffStats> {
     })
 }
 
-/// The repo's worktrees, one per line (`git worktree list`). Handy for the demo
+/// The repo's worktrees, one per line (`git worktree list`). Used for the demo
 /// and tests.
 pub async fn list(repo: &Path) -> Result<String> {
     let output = Command::new("git")
