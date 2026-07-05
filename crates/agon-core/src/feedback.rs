@@ -56,6 +56,7 @@ mod tests {
             score: Score {
                 attempted: true,
                 green: false,
+                empty_suite: false,
                 passed: 3,
                 failed: 1,
                 lint_warnings: 0,

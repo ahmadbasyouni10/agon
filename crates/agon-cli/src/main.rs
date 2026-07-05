@@ -472,6 +472,15 @@ fn apply_winner(outcome: &RaceOutcome, repo: &std::path::Path) -> Result<Option<
         eprintln!("--apply skipped: the winner's tests are RED — review the patch manually");
         return Ok(None);
     }
+    if winner.score.empty_suite {
+        // Green but nothing ran — auto-applying this would write unverified
+        // code, breaking the one promise (deterministic test-judged patches).
+        eprintln!(
+            "--apply skipped: the winner is GREEN but 0 tests ran (empty suite) — \
+             nothing was actually verified. Review the patch manually."
+        );
+        return Ok(None);
+    }
     if winner.patch.is_empty() {
         return Ok(None);
     }

@@ -243,6 +243,7 @@ async fn run_one(
                 score: Score {
                     attempted: false,
                     green: false,
+                    empty_suite: false,
                     passed: 0,
                     failed: 0,
                     lint_warnings: 0,
@@ -310,6 +311,13 @@ async fn run_one_inner(
     let score = Score {
         attempted,
         green: report.as_ref().map(|r| r.exit_ok).unwrap_or(false),
+        // Positive evidence of an empty suite: we PARSED the output and it says
+        // exactly 0 passed / 0 failed. Unparseable runners (counts == None) are
+        // NOT flagged — we can't claim they ran nothing, only that we can't read them.
+        empty_suite: report
+            .as_ref()
+            .map(|r| r.counts == Some((0, 0)))
+            .unwrap_or(false),
         passed,
         failed,
         lint_warnings,

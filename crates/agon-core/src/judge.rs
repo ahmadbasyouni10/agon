@@ -174,6 +174,12 @@ pub struct Score {
     pub attempted: bool,
     /// Tier 1: the test command exited 0 in its worktree. THE headline result.
     pub green: bool,
+    /// Tier 1b: green, but we parsed positive evidence that ZERO tests ran (an
+    /// empty/trivial suite: `test result: ... 0 passed; 0 failed`). A
+    /// green-but-empty run verified NOTHING — it must never be auto-applied and
+    /// ranks below a green that actually exercised tests. This is the guard
+    /// against the "no tests → instant false GREEN" trap.
+    pub empty_suite: bool,
     /// Tier 2: parsed test counts, when available.
     pub passed: u32,
     pub failed: u32,
@@ -199,12 +205,19 @@ pub fn cmp_scores(a: &Score, b: &Score) -> Ordering {
     b.attempted
         .cmp(&a.attempted) // true first
         .then(b.green.cmp(&a.green)) // green first
+        .then(empty_suite_penalty(a).cmp(&empty_suite_penalty(b))) // verified-green first
         .then(red_idle_penalty(a).cmp(&red_idle_penalty(b))) // see below
         .then(a.failed.cmp(&b.failed)) // fewer failures first
         .then(b.passed.cmp(&a.passed)) // more passes first
         .then(a.lint_warnings.cmp(&b.lint_warnings)) // cleaner first
         .then(a.diff_lines.cmp(&b.diff_lines)) // smaller diff first
         .then(a.duration_ms.cmp(&b.duration_ms)) // faster first
+}
+
+/// A green run that verified nothing (empty suite) ranks below a green run that
+/// actually exercised tests. No effect on red runs.
+fn empty_suite_penalty(s: &Score) -> u8 {
+    u8::from(s.green && s.empty_suite)
 }
 
 /// RED and changed nothing = ranks below RED with real work.
@@ -230,6 +243,7 @@ pub fn cmp_quality(a: &Score, b: &Score) -> Ordering {
     b.attempted
         .cmp(&a.attempted)
         .then(b.green.cmp(&a.green))
+        .then(empty_suite_penalty(a).cmp(&empty_suite_penalty(b)))
         .then(red_idle_penalty(a).cmp(&red_idle_penalty(b)))
         .then(a.failed.cmp(&b.failed))
         .then(b.passed.cmp(&a.passed))
@@ -242,14 +256,19 @@ pub fn explain(score: &Score) -> String {
     if !score.attempted {
         return "did not produce an attempt (crashed or timed out)".to_string();
     }
-    let tests = match (score.green, score.passed + score.failed) {
-        (true, 0) => "tests GREEN".to_string(),
-        (true, _) => format!("tests GREEN ({} passed)", score.passed),
-        (false, 0) => "tests RED".to_string(),
-        (false, _) => format!(
-            "tests RED ({} passed, {} failed)",
-            score.passed, score.failed
-        ),
+    let tests = if score.green && score.empty_suite {
+        // Honest about the trap: exit 0 but nothing ran.
+        "GREEN but 0 tests ran — nothing verified".to_string()
+    } else {
+        match (score.green, score.passed + score.failed) {
+            (true, 0) => "tests GREEN".to_string(),
+            (true, _) => format!("tests GREEN ({} passed)", score.passed),
+            (false, 0) => "tests RED".to_string(),
+            (false, _) => format!(
+                "tests RED ({} passed, {} failed)",
+                score.passed, score.failed
+            ),
+        }
     };
     let lint = if score.lint_warnings > 0 {
         format!(" · {} lint warnings", score.lint_warnings)
@@ -295,12 +314,35 @@ test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; fini
         Score {
             attempted: true,
             green: true,
+            empty_suite: false,
             passed: 2,
             failed: 0,
             lint_warnings: 0,
             diff_lines: 10,
             duration_ms: 5_000,
         }
+    }
+
+    #[test]
+    fn verified_green_beats_empty_green() {
+        // Two green contenders; the one that actually ran tests must win over
+        // one whose suite was empty (verified nothing).
+        let real = base_score();
+        let empty = Score {
+            empty_suite: true,
+            passed: 0,
+            failed: 0,
+            ..base_score()
+        };
+        assert_eq!(cmp_scores(&real, &empty), Ordering::Less);
+        // And an empty-green still beats an outright red.
+        let red = Score {
+            green: false,
+            passed: 0,
+            failed: 1,
+            ..base_score()
+        };
+        assert_eq!(cmp_scores(&empty, &red), Ordering::Less);
     }
 
     #[test]
