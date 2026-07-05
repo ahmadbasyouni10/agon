@@ -6,6 +6,11 @@
 **Race AI coding agents on one task. Your test suite picks the winner. Losers
 feed the next generation.**
 
+![agon racing three agents; the deterministic judge picks a winner](demo.gif)
+
+*Zero-setup: `agon demo-race` runs the race above with three scripted agents —
+no AI keys, no network. The multi-round evolutionary loop looks like this:*
+
 ```
 $ agon race "fix the failing date parser test" --rounds 3
 
