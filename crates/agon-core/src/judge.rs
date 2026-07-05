@@ -57,6 +57,9 @@ pub async fn run_tests(test_cmd: &str, workdir: &Path, timeout: Duration) -> Res
         .spawn()
         .with_context(|| format!("could not spawn test command: {test_cmd}"))?;
     let pgid = child.id();
+    if let Some(pgid) = pgid {
+        crate::cleanup::register_group(pgid);
+    }
 
     let output = match tokio::time::timeout(timeout, child.wait_with_output()).await {
         // A test suite that never finishes is a failing test suite. Reap the
@@ -64,6 +67,7 @@ pub async fn run_tests(test_cmd: &str, workdir: &Path, timeout: Duration) -> Res
         Err(_elapsed) => {
             if let Some(pgid) = pgid {
                 crate::agent::kill_process_group(pgid);
+                crate::cleanup::unregister_group(pgid);
             }
             return Ok(TestReport {
                 exit_ok: false,
@@ -72,7 +76,12 @@ pub async fn run_tests(test_cmd: &str, workdir: &Path, timeout: Duration) -> Res
                 duration: started.elapsed(),
             });
         }
-        Ok(output) => output.context("failed waiting for the test command")?,
+        Ok(output) => {
+            if let Some(pgid) = pgid {
+                crate::cleanup::unregister_group(pgid);
+            }
+            output.context("failed waiting for the test command")?
+        }
     };
 
     let mut combined = String::from_utf8_lossy(&output.stdout).into_owned();
@@ -134,15 +143,24 @@ pub async fn run_lint(lint_cmd: &str, workdir: &Path, timeout: Duration) -> Resu
         .spawn()
         .with_context(|| format!("could not spawn lint command: {lint_cmd}"))?;
     let pgid = child.id();
+    if let Some(pgid) = pgid {
+        crate::cleanup::register_group(pgid);
+    }
 
     let output = match tokio::time::timeout(timeout, child.wait_with_output()).await {
         Err(_elapsed) => {
             if let Some(pgid) = pgid {
                 crate::agent::kill_process_group(pgid);
+                crate::cleanup::unregister_group(pgid);
             }
             return Ok(u32::MAX);
         }
-        Ok(output) => output.context("failed waiting for the lint command")?,
+        Ok(output) => {
+            if let Some(pgid) = pgid {
+                crate::cleanup::unregister_group(pgid);
+            }
+            output.context("failed waiting for the lint command")?
+        }
     };
     let mut combined = String::from_utf8_lossy(&output.stdout).into_owned();
     combined.push_str(&String::from_utf8_lossy(&output.stderr));

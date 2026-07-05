@@ -100,6 +100,7 @@ enum Cmd {
 
 #[tokio::main]
 async fn main() -> Result<()> {
+    install_ctrlc_handler();
     match Cli::parse().command {
         Cmd::Race {
             task,
@@ -275,6 +276,21 @@ async fn main() -> Result<()> {
         Cmd::DemoWorktrees => demo_worktrees().await?,
     }
     Ok(())
+}
+
+/// On Ctrl-C, reap every in-flight agent process group and worktree before
+/// exiting. Agents run in their own process groups, so the terminal's SIGINT
+/// never reaches them — without this, a `claude` agent keeps billing and
+/// worktrees pile up in the user's repo after agon is gone.
+fn install_ctrlc_handler() {
+    tokio::spawn(async {
+        if tokio::signal::ctrl_c().await.is_ok() {
+            eprintln!("\n^C — stopping agents and cleaning up worktrees…");
+            agon_core::cleanup::reap_all();
+            // 130 = the conventional "terminated by Ctrl-C" exit code.
+            std::process::exit(130);
+        }
+    });
 }
 
 /// Run a race while printing progress lines as they arrive.

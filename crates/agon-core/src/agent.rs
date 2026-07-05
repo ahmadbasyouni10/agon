@@ -182,8 +182,13 @@ async fn run_cli(
     // Capture the group id (== the leader's pid) BEFORE wait_with_output
     // consumes the child, so the timeout branch can reap grandchildren.
     let pgid = child.id();
+    // Register the group so a Ctrl-C anywhere kills this agent's whole tree
+    // (otherwise a live `claude` keeps billing after agon dies).
+    if let Some(pgid) = pgid {
+        crate::cleanup::register_group(pgid);
+    }
 
-    match tokio::time::timeout(timeout, child.wait_with_output()).await {
+    let result = match tokio::time::timeout(timeout, child.wait_with_output()).await {
         Err(_elapsed) => {
             if let Some(pgid) = pgid {
                 kill_process_group(pgid);
@@ -206,7 +211,12 @@ async fn run_cli(
                 ))
             }
         }
+    };
+    // The group is reaped (finished or killed) — forget it either way.
+    if let Some(pgid) = pgid {
+        crate::cleanup::unregister_group(pgid);
     }
+    result
 }
 
 /// Run a local Ollama model: one chat turn, then apply its `<file>` blocks.

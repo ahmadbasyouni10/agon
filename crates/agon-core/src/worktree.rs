@@ -1,39 +1,46 @@
-//! Isolated git worktrees — one per racing agent.
+//! Isolated git worktrees, one per racing agent.
 //!
-//! A worktree is a second working directory attached to the same repository: it
+//! A worktree is like a second working directory attached to the same repo, it
 //! has its own files, branch, and index but shares the one `.git` object store,
+//! which is like history for the repo showing commits, etc.
 //! so creating one is cheap (no history is copied). That isolation is what lets
-//! N agents edit the same repo at once without clobbering each other.
+//! N agents edit the same repo at once without colliding.
 //!
-//! We shell out to the `git` binary (via `tokio::process`) rather than use the
-//! `git2` crate, because `git2::Worktree` is `!Send + !Sync` and would fight a
-//! design whose whole point is running things in parallel.
+//! I am using `git` binary (with `tokio::process`) to run commands
+//! instead of `git2` crate, bc `git2::Worktree` is `!Send + !Sync` and would fight a
+//! design whose whole point is running things in parallel. Send is when
+//! you can move a value between threads, Sync is when you can share a value between threads.
+//! And we can't do neither of these things with git2 crate
 
 use anyhow::{bail, Context, Result};
 use std::path::{Path, PathBuf};
 use tokio::process::Command;
 
-/// A git worktree that removes itself (and its branch) when it goes out of scope.
-///
-/// This is RAII: the cleanup lives in `Drop`, so a caller can't forget to remove
-/// the worktree, and it still gets cleaned up if the surrounding code returns
-/// early with `?` or panics.
+/// PathBuf is a type that represents a path to a file or dir so this can work across operating systems
+/// WorkTreeGuard is a RAII (Resource Acquisition Is Initialization) pattern
+/// create() acquires a git worktree and branch and stores it in the struct
+/// drop removes that worktree and branch when the struct goes out of scope
+/// doesnt have base field bc not needed when cleanup is called
 pub struct WorktreeGuard {
     repo: PathBuf,
-    path: PathBuf,
+    worktree_path: PathBuf,
     branch: String,
 }
 
 impl WorktreeGuard {
-    /// Add a worktree of `repo` at `path`, checked out to a new `branch` that
-    /// starts at `base` (a commit-ish such as a SHA or `"HEAD"`).
-    ///
-    /// Starting every agent from the *same* `base` is what makes the race fair.
-    pub async fn create(repo: &Path, path: &Path, branch: &str, base: &str) -> Result<Self> {
+    /// Add a worktree of `repo` at `worktree_path`, checked out to a new `branch` that
+    /// starts at `base` (a commit such as a SHA or `"HEAD"`).
+    /// Starting every agent from the same `base` is what makes the race fair.
+    pub async fn create(
+        repo: &Path,
+        worktree_path: &Path,
+        branch: &str,
+        base: &str,
+    ) -> Result<Self> {
         let output = Command::new("git")
             .current_dir(repo)
             .args(["worktree", "add", "-b", branch])
-            .arg(path)
+            .arg(worktree_path)
             .arg(base)
             .output()
             .await
@@ -45,17 +52,26 @@ impl WorktreeGuard {
                 String::from_utf8_lossy(&output.stderr).trim()
             );
         }
+        // Register for emergency cleanup: if a signal (Ctrl-C) kills the
+        // process before this guard's Drop runs, the handler still removes it.
+        crate::cleanup::register_worktree(repo, worktree_path, branch);
 
+        // Return owned copies so the guard doesn't depend on the caller's
+        // PathBufs/Strings still being alive. Borrows in the struct would tie
+        // the guard's lifetime to whoever created it.
         Ok(Self {
             repo: repo.to_path_buf(),
-            path: path.to_path_buf(),
+            worktree_path: worktree_path.to_path_buf(),
             branch: branch.to_string(),
         })
     }
 
-    /// Path to the isolated checkout the agent should work in.
+    /// this returns a reference to the worktree_path
+    /// bc we want to return a reference to the worktree_path
+    /// so the caller can use it to access the worktree_path
+    /// since the fields in the struct are private
     pub fn path(&self) -> &Path {
-        &self.path
+        &self.worktree_path
     }
 }
 
@@ -64,7 +80,10 @@ impl Drop for WorktreeGuard {
         // `Drop` is synchronous and can't `.await` or return an error, so we use
         // the blocking std::process here and only log on failure. The Tokio
         // `Command` can't be awaited from inside `drop`.
-        cleanup(&self.repo, &self.path, &self.branch);
+        cleanup(&self.repo, &self.worktree_path, &self.branch);
+        // Normal cleanup done — drop it from the emergency registry so a later
+        // Ctrl-C doesn't try to remove an already-gone worktree.
+        crate::cleanup::unregister_worktree(&self.worktree_path);
     }
 }
 
@@ -72,13 +91,13 @@ impl Drop for WorktreeGuard {
 ///
 /// Used by `Drop` and to sweep leftovers from a previous crashed run. Errors are
 /// deliberately ignored: if the worktree is already gone there's nothing to do.
-pub fn cleanup(repo: &Path, path: &Path, branch: &str) {
+pub fn cleanup(repo: &Path, worktree_path: &Path, branch: &str) {
     // Output is silenced because "nothing to remove" is a normal outcome (e.g.
     // sweeping before the very first run), and we don't want that noise.
     let _ = std::process::Command::new("git")
         .current_dir(repo)
         .args(["worktree", "remove", "--force"])
-        .arg(path)
+        .arg(worktree_path)
         .stdout(std::process::Stdio::null())
         .stderr(std::process::Stdio::null())
         .status();

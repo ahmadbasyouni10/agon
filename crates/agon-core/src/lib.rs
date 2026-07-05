@@ -1,4 +1,5 @@
 pub mod agent;
+pub mod cleanup;
 pub mod evolve;
 pub mod exercises;
 pub mod feedback;
