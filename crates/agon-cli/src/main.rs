@@ -11,7 +11,7 @@ mod tui;
 use std::path::PathBuf;
 use std::time::Duration;
 
-use agon_core::agent::AgentSpec;
+use agon_core::agent::{self, AgentSpec, Contender};
 use agon_core::race::{self, RaceConfig, RaceEvent, RaceOutcome};
 use agon_core::worktree::{self, WorktreeGuard};
 use anyhow::{Context, Result};
@@ -43,7 +43,9 @@ enum Cmd {
         #[arg(long, default_value = ".")]
         repo: PathBuf,
         /// Comma-separated agents: claude | codex | ollama:<model> |
-        /// custom:<name>=<shell command>.
+        /// custom:<name>=<shell command>. Add a persona with @: claude@surgical,
+        /// claude@bold, ollama:qwen3.5:9b@test-first (personas: surgical, bold,
+        /// test-first, cautious) — the same model competing under strategies.
         #[arg(long)]
         agents: Option<String>,
         /// Shell command the judge runs in each worktree.
@@ -165,13 +167,7 @@ async fn main() -> Result<()> {
             let r = config::resolve(&repo, agents, test_cmd, lint_cmd, timeout_secs, rounds)?;
             // Filter empties so a trailing comma / stray space in the agent list
             // is forgiving, not a confusing "unknown agent ''" error.
-            let agents = r
-                .agents
-                .split(',')
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-                .map(AgentSpec::parse)
-                .collect::<Result<Vec<_>>>()?;
+            let agents = parse_contenders(&r.agents)?;
             anyhow::ensure!(!agents.is_empty(), "no agents specified");
             // Duplicate agent NAMES corrupt everything downstream: two verdicts
             // with the same label, an agent that plays itself in the ratings,
@@ -503,13 +499,7 @@ async fn fix_command(
     preflight_repo(&repo)?;
     // `fix` defaults to 2 rounds (one iteration if the first attempt misses).
     let r = config::resolve(&repo, agents, test_cmd, None, None, rounds.or(Some(2)))?;
-    let agents = r
-        .agents
-        .split(',')
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .map(AgentSpec::parse)
-        .collect::<Result<Vec<_>>>()?;
+    let agents = parse_contenders(&r.agents)?;
     ensure_unique_agent_names(&agents)?;
 
     // Probe HEAD to find the failure the agents must fix.
@@ -703,22 +693,58 @@ fn record_ratings(repo: &std::path::Path, outcome: &RaceOutcome) -> Result<()> {
     store.save(&path)
 }
 
-/// Only the fixed-form provider agents are rated; custom scratch agents aren't.
-fn is_rateable_agent(name: &str) -> bool {
-    name == "claude" || name == "codex" || name.starts_with("ollama:")
+/// Parse the comma-separated agent list into contenders, honoring the persona
+/// syntax `agent@persona` (e.g. `claude@surgical`, `ollama:qwen3.5:9b@bold`).
+/// Custom agents (`custom:name=cmd`) never take a persona — their command may
+/// contain an `@`.
+fn parse_contenders(list: &str) -> Result<Vec<Contender>> {
+    list.split(',')
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(parse_one_contender)
+        .collect()
 }
 
-/// Reject two agents sharing a display name — they'd collide in verdicts,
-/// ratings, and the TUI. (Two of the SAME model is fine via distinct names,
-/// e.g. `custom:claude-a=...,custom:claude-b=...`.)
-fn ensure_unique_agent_names(agents: &[AgentSpec]) -> Result<()> {
+fn parse_one_contender(s: &str) -> Result<Contender> {
+    if s.starts_with("custom:") {
+        return Ok(Contender::plain(AgentSpec::parse(s)?));
+    }
+    match s.split_once('@') {
+        Some((agent_str, persona_name)) => {
+            let spec = AgentSpec::parse(agent_str)?;
+            let persona = agent::builtin_persona(persona_name).with_context(|| {
+                format!(
+                    "unknown persona {persona_name:?} — built-in personas: {}",
+                    agent::BUILTIN_PERSONAS.join(", ")
+                )
+            })?;
+            Ok(Contender {
+                spec,
+                persona: Some(persona),
+            })
+        }
+        None => Ok(Contender::plain(AgentSpec::parse(s)?)),
+    }
+}
+
+/// Only fixed-form provider agents are rated; custom scratch agents aren't.
+/// A persona'd name like `claude@surgical` IS rated (per-persona is the point).
+fn is_rateable_agent(name: &str) -> bool {
+    let base = name.split('@').next().unwrap_or(name);
+    base == "claude" || base == "codex" || base.starts_with("ollama:")
+}
+
+/// Reject two contenders sharing a display name — they'd collide in verdicts,
+/// ratings, and the TUI. (Two of the same model is fine via distinct personas,
+/// e.g. `claude@surgical,claude@bold`.)
+fn ensure_unique_agent_names(agents: &[Contender]) -> Result<()> {
     let mut seen = std::collections::HashSet::new();
-    for spec in agents {
-        let name = spec.name();
+    for c in agents {
+        let name = c.name();
         anyhow::ensure!(
             seen.insert(name.clone()),
-            "two agents share the name {name:?} — give each a distinct name \
-             (e.g. custom:{name}-1=…, custom:{name}-2=…)"
+            "two agents share the name {name:?} — give each a distinct name or persona \
+             (e.g. claude@surgical, claude@bold)"
         );
     }
     Ok(())
@@ -992,18 +1018,18 @@ async fn demo_race() -> Result<()> {
         lint_cmd: None,
         baseline: true,
         agents: vec![
-            AgentSpec::Custom {
+            Contender::plain(AgentSpec::Custom {
                 name: "surgical-sam".into(),
                 command: "sleep 1; printf 'hello agon\\n' > greeting.txt; true".into(),
-            },
-            AgentSpec::Custom {
+            }),
+            Contender::plain(AgentSpec::Custom {
                 name: "wrong-wanda".into(),
                 command: "printf 'hola agon\\n' > greeting.txt; true".into(),
-            },
-            AgentSpec::Custom {
+            }),
+            Contender::plain(AgentSpec::Custom {
                 name: "crashing-carl".into(),
                 command: "echo 'segfault (pretend)'; exit 1".into(),
-            },
+            }),
         ],
         test_cmd: "sh check.sh".into(),
         agent_timeout: Duration::from_secs(30),

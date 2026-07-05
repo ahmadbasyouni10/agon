@@ -164,7 +164,14 @@ pub async fn run_generations(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::agent::AgentSpec;
+    use crate::agent::{AgentSpec, Contender};
+
+    fn custom(name: &str, command: &str) -> Contender {
+        Contender::plain(AgentSpec::Custom {
+            name: name.into(),
+            command: command.into(),
+        })
+    }
     use std::time::Duration;
     use tokio::process::Command;
 
@@ -234,10 +241,7 @@ esac
         let cfg = EvolveConfig {
             race: RaceConfig {
                 task: "make check.sh pass".into(),
-                agents: vec![AgentSpec::Custom {
-                    name: "learner".into(),
-                    command: "sh agent.sh".into(),
-                }],
+                agents: vec![custom("learner", "sh agent.sh")],
                 test_cmd: "sh check.sh".into(),
                 lint_cmd: None,
                 baseline: true,
@@ -280,10 +284,7 @@ esac
             race: RaceConfig {
                 task: "make check.sh pass".into(),
                 // This agent never learns: same wrong answer every round.
-                agents: vec![AgentSpec::Custom {
-                    name: "stubborn".into(),
-                    command: "printf 'nope\\n' > secret.txt; true".into(),
-                }],
+                agents: vec![custom("stubborn", "printf 'nope\\n' > secret.txt; true")],
                 test_cmd: "sh check.sh".into(),
                 lint_cmd: None,
                 baseline: false,

@@ -13,7 +13,7 @@ use anyhow::{Context, Result};
 use tokio::sync::mpsc;
 use tokio::task::JoinSet;
 
-use crate::agent::{self, AgentSpec, AttemptOutcome};
+use crate::agent::{self, AttemptOutcome, Contender};
 use crate::judge::{self, Score};
 use crate::worktree::{self, WorktreeGuard};
 
@@ -22,7 +22,7 @@ use crate::worktree::{self, WorktreeGuard};
 #[derive(Debug, Clone)]
 pub struct RaceConfig {
     pub task: String,
-    pub agents: Vec<AgentSpec>,
+    pub agents: Vec<Contender>,
     /// Shell command the judge runs in each worktree, e.g. `cargo test`.
     pub test_cmd: String,
     /// Optional lint command (e.g. `cargo clippy`); its warning count is a
@@ -177,10 +177,10 @@ pub async fn run_race(
     // work. Only a genuine panic can drop a contender — handled at the drain.
     let mut set: JoinSet<Verdict> = JoinSet::new();
 
-    for (i, spec) in cfg.agents.iter().enumerate() {
+    for (i, contender) in cfg.agents.iter().enumerate() {
         let repo = repo.to_path_buf();
         let base = base.clone();
-        let spec = spec.clone();
+        let contender = contender.clone();
         let cfg = cfg.clone();
         let events = events.clone();
         let wt_path = runs_root.join(format!("{run_id}-agent-{i}"));
@@ -188,10 +188,12 @@ pub async fn run_race(
 
         set.spawn(async move {
             events
-                .send(RaceEvent::Started { agent: spec.name() })
+                .send(RaceEvent::Started {
+                    agent: contender.name(),
+                })
                 .await
                 .ok();
-            run_one(&repo, &base, &spec, &cfg, &wt_path, &branch, &events).await
+            run_one(&repo, &base, &contender, &cfg, &wt_path, &branch, &events).await
         });
     }
 
@@ -221,25 +223,25 @@ pub async fn run_race(
 async fn run_one(
     repo: &Path,
     base: &str,
-    spec: &AgentSpec,
+    contender: &Contender,
     cfg: &RaceConfig,
     wt_path: &Path,
     branch: &str,
     events: &mpsc::Sender<RaceEvent>,
 ) -> Verdict {
-    match run_one_inner(repo, base, spec, cfg, wt_path, branch, events).await {
+    match run_one_inner(repo, base, contender, cfg, wt_path, branch, events).await {
         Ok(verdict) => verdict,
         Err(err) => {
             let reason = format!("could not run: {err:#}");
             events
                 .send(RaceEvent::Judged {
-                    agent: spec.name(),
+                    agent: contender.name(),
                     summary: reason.clone(),
                 })
                 .await
                 .ok();
             Verdict {
-                agent: spec.name(),
+                agent: contender.name(),
                 score: Score {
                     attempted: false,
                     green: false,
@@ -262,7 +264,7 @@ async fn run_one(
 async fn run_one_inner(
     repo: &Path,
     base: &str,
-    spec: &AgentSpec,
+    contender: &Contender,
     cfg: &RaceConfig,
     wt_path: &Path,
     branch: &str,
@@ -272,12 +274,14 @@ async fn run_one_inner(
     worktree::cleanup(repo, wt_path, branch);
     let guard = WorktreeGuard::create(repo, wt_path, branch, base).await?;
 
-    // Every agent gets the identical task + style contract — see styled_task.
-    let task = agent::styled_task(&cfg.task);
-    let attempt = agent::run(spec, &task, guard.path(), cfg.agent_timeout).await;
+    // The task = this contender's persona strategy (if any) + the shared task +
+    // the style contract. Persona differences are the ONLY difference between
+    // two entrants of the same model.
+    let task = agent::styled_task(&contender.task(&cfg.task));
+    let attempt = agent::run(&contender.spec, &task, guard.path(), cfg.agent_timeout).await;
     events
         .send(RaceEvent::AgentFinished {
-            agent: attempt.agent.clone(),
+            agent: contender.name(),
             summary: match &attempt.outcome {
                 AttemptOutcome::Completed => format!("finished in {:.1?}", attempt.duration),
                 AttemptOutcome::TimedOut => "TIMED OUT".to_string(),
@@ -327,14 +331,14 @@ async fn run_one_inner(
     let explanation = judge::explain(&score);
     events
         .send(RaceEvent::Judged {
-            agent: attempt.agent.clone(),
+            agent: contender.name(),
             summary: explanation.clone(),
         })
         .await
         .ok();
 
     Ok(Verdict {
-        agent: attempt.agent,
+        agent: contender.name(),
         score,
         explanation,
         patch: diff.map(|d| d.patch).unwrap_or_default(),
@@ -354,7 +358,16 @@ fn runs_dir() -> Result<PathBuf> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::agent::AgentSpec;
     use tokio::process::Command;
+
+    /// A scripted custom contender, for concise tests.
+    fn custom(name: &str, command: &str) -> Contender {
+        Contender::plain(AgentSpec::Custom {
+            name: name.into(),
+            command: command.into(),
+        })
+    }
 
     async fn git(dir: &Path, args: &[&str]) -> Result<()> {
         let status = Command::new("git")
@@ -406,18 +419,9 @@ mod tests {
         let cfg = RaceConfig {
             task: "make check.sh pass".into(),
             agents: vec![
-                AgentSpec::Custom {
-                    name: "wrong-fix".into(),
-                    command: "printf 'hola agon\\n' > greeting.txt; true".into(),
-                },
-                AgentSpec::Custom {
-                    name: "right-fix".into(),
-                    command: "printf 'hello agon\\n' > greeting.txt; true".into(),
-                },
-                AgentSpec::Custom {
-                    name: "crasher".into(),
-                    command: "exit 7".into(),
-                },
+                custom("wrong-fix", "printf 'hola agon\\n' > greeting.txt; true"),
+                custom("right-fix", "printf 'hello agon\\n' > greeting.txt; true"),
+                custom("crasher", "exit 7"),
             ],
             test_cmd: "sh check.sh".into(),
             lint_cmd: None,
@@ -468,10 +472,10 @@ mod tests {
 
         let cfg = RaceConfig {
             task: "make check.sh pass".into(),
-            agents: vec![AgentSpec::Custom {
-                name: "fixer".into(),
-                command: "printf 'hello agon\\n' > greeting.txt; true".into(),
-            }],
+            agents: vec![custom(
+                "fixer",
+                "printf 'hello agon\\n' > greeting.txt; true",
+            )],
             // The test command writes a junk artifact, like a coverage db.
             test_cmd: "touch coverage.db .pytest_cache_marker; sh check.sh".into(),
             lint_cmd: None,
@@ -511,17 +515,10 @@ mod tests {
         let cfg = RaceConfig {
             task: "make check.sh pass".into(),
             agents: vec![
-                AgentSpec::Custom {
-                    name: "good".into(),
-                    command: "printf 'hello agon\\n' > greeting.txt; true".into(),
-                },
-                // A test command that cannot run at all for this lane would be
-                // an infra error; simulate a contender whose agent process
-                // fails hard (non-zero, no diff) — still a verdict, not an abort.
-                AgentSpec::Custom {
-                    name: "broken".into(),
-                    command: "exit 3".into(),
-                },
+                custom("good", "printf 'hello agon\\n' > greeting.txt; true"),
+                // A contender whose agent process fails hard (non-zero, no
+                // diff) still produces a verdict — it must not abort the race.
+                custom("broken", "exit 3"),
             ],
             test_cmd: "sh check.sh".into(),
             lint_cmd: None,

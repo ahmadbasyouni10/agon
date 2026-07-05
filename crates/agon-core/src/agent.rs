@@ -82,6 +82,74 @@ impl AgentSpec {
     }
 }
 
+/// A persona: a strategy prompt prefix + a short label. Lets the SAME model
+/// compete against itself under different strategies (surgical vs bold vs
+/// test-first) — a cheap, genuinely novel way to see which *approach* wins on
+/// your repo, on a single Claude subscription.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Persona {
+    pub name: String,
+    pub prompt: String,
+}
+
+/// Resolve a built-in persona by name, or `None` if it isn't one.
+pub fn builtin_persona(name: &str) -> Option<Persona> {
+    let prompt = match name {
+        "surgical" => "STRATEGY: Make the smallest, cleanest change that fixes the \
+            problem. Touch as few lines as possible; do not refactor unrelated code.",
+        "bold" => "STRATEGY: Fix the root cause even if it takes a larger refactor. \
+            Prefer the cleanest final design over the smallest diff.",
+        "test-first" => "STRATEGY: First add a test that reproduces the problem, then \
+            make it pass. Favor stronger coverage.",
+        "cautious" => "STRATEGY: Prefer a minimal, low-risk fix. Avoid new dependencies \
+            and avoid changing public APIs or behavior beyond the task.",
+        _ => return None,
+    };
+    Some(Persona {
+        name: name.to_string(),
+        prompt: prompt.to_string(),
+    })
+}
+
+/// The built-in persona names, for help text and error messages.
+pub const BUILTIN_PERSONAS: &[&str] = &["surgical", "bold", "test-first", "cautious"];
+
+/// A race entrant: which brain (`spec`) plus an optional persona strategy.
+/// The race works in terms of Contenders so the same model can enter several
+/// times under different personas, each with a distinct display name.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Contender {
+    pub spec: AgentSpec,
+    pub persona: Option<Persona>,
+}
+
+impl Contender {
+    /// A contender with no persona (the common case).
+    pub fn plain(spec: AgentSpec) -> Self {
+        Self {
+            spec,
+            persona: None,
+        }
+    }
+
+    /// Display name: `claude`, or `claude@surgical` when a persona is set.
+    pub fn name(&self) -> String {
+        match &self.persona {
+            Some(p) => format!("{}@{}", self.spec.name(), p.name),
+            None => self.spec.name(),
+        }
+    }
+
+    /// The task text this contender receives: its persona strategy (if any)
+    /// prepended to the shared task.
+    pub fn task(&self, base_task: &str) -> String {
+        match &self.persona {
+            Some(p) => format!("{}\n\n{base_task}", p.prompt),
+            None => base_task.to_string(),
+        }
+    }
+}
+
 /// What happened when an agent attempted the task.
 #[derive(Debug)]
 pub enum AttemptOutcome {
@@ -330,6 +398,29 @@ mod tests {
             }
         );
         assert!(AgentSpec::parse("gpt-99").is_err());
+    }
+
+    #[test]
+    fn personas_shape_name_and_task() {
+        let surgical = builtin_persona("surgical").unwrap();
+        let c = Contender {
+            spec: AgentSpec::Claude,
+            persona: Some(surgical),
+        };
+        // Distinct display name so it can compete with other personas.
+        assert_eq!(c.name(), "claude@surgical");
+        // The task carries the strategy prefix, then the base task.
+        let task = c.task("fix the bug");
+        assert!(task.contains("STRATEGY"));
+        assert!(task.trim_end().ends_with("fix the bug"));
+
+        // A plain contender is unchanged.
+        let plain = Contender::plain(AgentSpec::Claude);
+        assert_eq!(plain.name(), "claude");
+        assert_eq!(plain.task("fix the bug"), "fix the bug");
+
+        // Unknown persona name → None (the CLI turns this into a clear error).
+        assert!(builtin_persona("nonsense").is_none());
     }
 
     #[test]
