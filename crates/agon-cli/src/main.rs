@@ -35,8 +35,13 @@ enum Cmd {
         #[arg(long, default_value = ".")]
         repo: PathBuf,
         /// Comma-separated agents: claude | codex | ollama:<model> |
-        /// custom:<name>=<shell command>.
-        #[arg(long, default_value = "ollama:qwen3.5:9b", value_delimiter = ',')]
+        /// custom:<name>=<shell command>. Default races your strongest agent
+        /// against the free local one, so every run doubles as leaderboard data.
+        #[arg(
+            long,
+            default_value = "claude,ollama:qwen3.5:9b",
+            value_delimiter = ','
+        )]
         agents: Vec<String>,
         /// Shell command the judge runs in each worktree.
         #[arg(long, default_value = "cargo test")]
@@ -47,6 +52,10 @@ enum Cmd {
         /// Where to save the winning patch.
         #[arg(long)]
         save_patch: Option<PathBuf>,
+        /// Apply the winning patch to the repo automatically — but only if its
+        /// tests are GREEN. A red winner is never auto-applied.
+        #[arg(long)]
+        apply: bool,
     },
     /// Zero-setup proof the whole machine works: builds a throwaway repo with
     /// a failing check and races three scripted agents on it.
@@ -66,6 +75,7 @@ async fn main() -> Result<()> {
             test_cmd,
             timeout_secs,
             save_patch,
+            apply,
         } => {
             let agents = agents
                 .iter()
@@ -80,7 +90,10 @@ async fn main() -> Result<()> {
                 test_timeout: Duration::from_secs(timeout_secs),
             };
             let outcome = race_with_live_output(&repo, cfg).await?;
-            report(&outcome, save_patch.as_deref())?;
+            let patch_file = report(&outcome, save_patch.as_deref())?;
+            if apply {
+                apply_winner(&outcome, patch_file.as_deref(), &repo)?;
+            }
         }
         Cmd::DemoRace => demo_race().await?,
         Cmd::DemoWorktrees => demo_worktrees().await?,
@@ -117,8 +130,10 @@ async fn race_with_live_output(repo: &std::path::Path, cfg: RaceConfig) -> Resul
     race_task.await.context("race task panicked")?
 }
 
-/// Print the podium and optionally save the winning patch.
-fn report(outcome: &RaceOutcome, save_patch: Option<&std::path::Path>) -> Result<()> {
+/// Print the podium and save the winning patch. Returns the path the patch
+/// was written to (None if the winner had no diff), so `--apply` operates on
+/// the exact file we just wrote — never a stale one.
+fn report(outcome: &RaceOutcome, save_patch: Option<&std::path::Path>) -> Result<Option<PathBuf>> {
     println!(
         "\n=== VERDICT (base {}) ===",
         &outcome.base[..12.min(outcome.base.len())]
@@ -134,11 +149,11 @@ fn report(outcome: &RaceOutcome, save_patch: Option<&std::path::Path>) -> Result
     }
 
     let Some(winner) = outcome.winner() else {
-        return Ok(());
+        return Ok(None);
     };
     if winner.patch.is_empty() {
         println!("\nwinner produced no diff — nothing to apply");
-        return Ok(());
+        return Ok(None);
     }
 
     let path = save_patch
@@ -155,6 +170,35 @@ fn report(outcome: &RaceOutcome, save_patch: Option<&std::path::Path>) -> Result
         path.display(),
         path.display()
     );
+    Ok(Some(path))
+}
+
+/// `--apply`: put the winning patch straight into the user's repo — with the
+/// one non-negotiable guard that a RED winner is never applied. "Winner" only
+/// means "best of this field"; it can still be a failure.
+fn apply_winner(
+    outcome: &RaceOutcome,
+    patch_file: Option<&std::path::Path>,
+    repo: &std::path::Path,
+) -> Result<()> {
+    let (Some(winner), Some(patch_file)) = (outcome.winner(), patch_file) else {
+        return Ok(());
+    };
+    if !winner.score.green {
+        println!("--apply skipped: the winner's tests are RED — review the patch manually");
+        return Ok(());
+    }
+    let status = std::process::Command::new("git")
+        .current_dir(repo)
+        .arg("apply")
+        .arg(patch_file)
+        .status()
+        .context("could not run git apply")?;
+    anyhow::ensure!(
+        status.success(),
+        "git apply failed — has the repo changed since the race started?"
+    );
+    println!("applied {} to {}", patch_file.display(), repo.display());
     Ok(())
 }
 

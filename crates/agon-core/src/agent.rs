@@ -224,6 +224,24 @@ async fn run_local(
     Ok((AttemptOutcome::Completed, tail_of(&reply, 2000)))
 }
 
+/// The shared style contract every competitor receives with its task.
+///
+/// Same rules for everyone — a fairness requirement, not just taste: the judge
+/// penalizes bloat (diff size ranks above speed), so every agent must hear the
+/// same "write it like a senior engineer" brief or the comparison is rigged.
+/// This is prompting-side quality; measuring-side quality (lint tier, LLM
+/// rubric on ties) is tracked in ROADMAP Phase 4.5.
+pub fn styled_task(task: &str) -> String {
+    format!(
+        "{task}\n\n\
+         STYLE RULES (you are competing; violations cost you the win):\n\
+         - Make the smallest clean change that solves the task. No unrelated edits.\n\
+         - No defensive bloat, no commented-out code, no TODO litter, no rambling comments.\n\
+         - Match the repo's existing style and naming exactly.\n\
+         - No new dependencies unless the task is impossible without one."
+    )
+}
+
 /// The instruction wrapper that teaches a chat model the file-block protocol.
 fn local_prompt(task: &str) -> String {
     format!(
@@ -281,6 +299,13 @@ mod tests {
             }
         );
         assert!(AgentSpec::parse("gpt-99").is_err());
+    }
+
+    #[test]
+    fn styled_task_keeps_the_task_and_adds_the_contract() {
+        let t = styled_task("fix the parser");
+        assert!(t.starts_with("fix the parser"));
+        assert!(t.contains("smallest clean change"));
     }
 
     #[test]

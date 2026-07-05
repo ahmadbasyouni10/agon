@@ -136,7 +136,9 @@ async fn run_one(
     worktree::cleanup(repo, wt_path, branch);
     let guard = WorktreeGuard::create(repo, wt_path, branch, base).await?;
 
-    let attempt = agent::run(spec, &cfg.task, guard.path(), cfg.agent_timeout).await;
+    // Every agent gets the identical task + style contract — see styled_task.
+    let task = agent::styled_task(&cfg.task);
+    let attempt = agent::run(spec, &task, guard.path(), cfg.agent_timeout).await;
     events
         .send(RaceEvent::AgentFinished {
             agent: attempt.agent.clone(),
