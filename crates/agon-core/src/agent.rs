@@ -1,0 +1,350 @@
+//! Agents — the competitors in a race.
+//!
+//! Every agent gets the same task and its own isolated worktree; how it does
+//! the work is its own business. The provider list is an `enum` dispatched by
+//! `match`, NOT `Box<dyn Agent>` — Rust's native `async fn` in traits isn't
+//! dyn-compatible, and the enum keeps every supported provider visible in one
+//! place (CLAUDE.md / DECISIONS.md).
+//!
+//! Money rules (CLAUDE.md, non-negotiable):
+//! - `Local` (Ollama) is free and the default.
+//! - `Claude`/`Codex` shell out to the *official CLIs*, which use the user's
+//!   already-authenticated subscription. We never reimplement their OAuth.
+//! - We scrub `ANTHROPIC_API_KEY`/`OPENAI_API_KEY` from every child process:
+//!   a stray key makes `claude -p` silently bill pay-as-you-go instead of the
+//!   subscription (the documented $1,800 footgun).
+
+use std::path::Path;
+use std::process::Stdio;
+use std::time::{Duration, Instant};
+
+use anyhow::{Context, Result};
+use tokio::process::Command;
+
+use crate::patch;
+
+/// Environment variables that must never reach a spawned agent.
+const SCRUBBED_ENV: &[&str] = &["ANTHROPIC_API_KEY", "OPENAI_API_KEY"];
+
+/// Which brain drives a competitor.
+#[derive(Debug, Clone, PartialEq)]
+pub enum AgentSpec {
+    /// A free local model served by Ollama (e.g. `qwen3.5:9b`). The default.
+    Local { model: String },
+    /// The official `claude` CLI (subscription auth).
+    Claude,
+    /// The official `codex` CLI (subscription auth).
+    Codex,
+    /// Any shell command. The task is appended as the last argument. This is
+    /// how tests race deterministic "agents", and how users plug in anything
+    /// we haven't wrapped yet.
+    Custom { name: String, command: String },
+}
+
+impl AgentSpec {
+    /// Parse the CLI syntax: `ollama:<model>`, `claude`, `codex`,
+    /// or `custom:<name>=<shell command>`.
+    pub fn parse(s: &str) -> Result<Self> {
+        if let Some(model) = s.strip_prefix("ollama:") {
+            return Ok(Self::Local {
+                model: model.to_string(),
+            });
+        }
+        if let Some(rest) = s.strip_prefix("custom:") {
+            let Some((name, command)) = rest.split_once('=') else {
+                anyhow::bail!("custom agent must look like custom:<name>=<shell command>");
+            };
+            return Ok(Self::Custom {
+                name: name.to_string(),
+                command: command.to_string(),
+            });
+        }
+        match s {
+            "claude" => Ok(Self::Claude),
+            "codex" => Ok(Self::Codex),
+            other => anyhow::bail!(
+                "unknown agent '{other}' (expected claude, codex, ollama:<model>, \
+                 or custom:<name>=<command>)"
+            ),
+        }
+    }
+
+    /// Short display name used in progress output and verdicts.
+    pub fn name(&self) -> String {
+        match self {
+            Self::Local { model } => format!("ollama:{model}"),
+            Self::Claude => "claude".to_string(),
+            Self::Codex => "codex".to_string(),
+            Self::Custom { name, .. } => name.clone(),
+        }
+    }
+}
+
+/// What happened when an agent attempted the task.
+#[derive(Debug)]
+pub enum AttemptOutcome {
+    /// The agent ran to completion (its edits may still be wrong — the judge
+    /// decides that, not us).
+    Completed,
+    /// The agent blew its time budget and was killed.
+    TimedOut,
+    /// The agent could not run at all (binary missing, Ollama down, ...).
+    Failed { reason: String },
+}
+
+/// One agent's finished attempt, ready for judging.
+#[derive(Debug)]
+pub struct Attempt {
+    pub agent: String,
+    pub outcome: AttemptOutcome,
+    pub duration: Duration,
+    /// The last chunk of the agent's combined stdout+stderr — enough to debug
+    /// a weird attempt without storing megabytes.
+    pub output_tail: String,
+}
+
+/// Run one agent against `task` inside `workdir`, with a hard time budget.
+pub async fn run(spec: &AgentSpec, task: &str, workdir: &Path, timeout: Duration) -> Attempt {
+    let started = Instant::now();
+    let result = match spec {
+        AgentSpec::Local { model } => run_local(model, task, workdir, timeout).await,
+        AgentSpec::Claude => {
+            // -p = print/headless mode; acceptEdits lets it write files without
+            // an interactive permission prompt (it's editing a throwaway
+            // worktree, not the user's checkout).
+            let cmd = format!(
+                "claude -p --permission-mode acceptEdits {}",
+                shell_quote(task)
+            );
+            run_cli(&cmd, workdir, timeout).await
+        }
+        AgentSpec::Codex => {
+            let cmd = format!("codex exec --full-auto {}", shell_quote(task));
+            run_cli(&cmd, workdir, timeout).await
+        }
+        AgentSpec::Custom { command, .. } => {
+            let cmd = format!("{command} {}", shell_quote(task));
+            run_cli(&cmd, workdir, timeout).await
+        }
+    };
+
+    let duration = started.elapsed();
+    match result {
+        Ok((outcome, output_tail)) => Attempt {
+            agent: spec.name(),
+            outcome,
+            duration,
+            output_tail,
+        },
+        Err(err) => Attempt {
+            agent: spec.name(),
+            // `{err:#}` prints the whole anyhow context chain on one line —
+            // "could not reach Ollama...: connection refused" — which is what
+            // you want in a verdict.
+            outcome: AttemptOutcome::Failed {
+                reason: format!("{err:#}"),
+            },
+            duration,
+            output_tail: String::new(),
+        },
+    }
+}
+
+/// Spawn a CLI agent via `sh -c`, scrubbed and sandboxed to `workdir`.
+async fn run_cli(
+    command: &str,
+    workdir: &Path,
+    timeout: Duration,
+) -> Result<(AttemptOutcome, String)> {
+    let mut cmd = Command::new("sh");
+    cmd.args(["-c", command])
+        .current_dir(workdir)
+        // No interactive input: an agent that waits for a keypress would hang
+        // until the timeout instead of blocking the whole race.
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        // If our future is dropped (timeout, ctrl-c, panic), Tokio kills the
+        // child instead of leaking a live `claude` process that keeps billing.
+        .kill_on_drop(true);
+    for var in SCRUBBED_ENV {
+        cmd.env_remove(var);
+    }
+
+    let child = cmd
+        .spawn()
+        .with_context(|| format!("could not spawn agent command: {command}"))?;
+
+    // `timeout` wraps the wait-future. If the budget expires, the future is
+    // dropped -> the child is dropped -> kill_on_drop terminates it. That is
+    // the whole timeout mechanism; no manual kill bookkeeping.
+    match tokio::time::timeout(timeout, child.wait_with_output()).await {
+        Err(_elapsed) => Ok((AttemptOutcome::TimedOut, String::new())),
+        Ok(output) => {
+            let output = output.context("failed waiting for the agent process")?;
+            let mut combined = String::from_utf8_lossy(&output.stdout).into_owned();
+            combined.push_str(&String::from_utf8_lossy(&output.stderr));
+            let tail = tail_of(&combined, 2000);
+            if output.status.success() {
+                Ok((AttemptOutcome::Completed, tail))
+            } else {
+                Ok((
+                    AttemptOutcome::Failed {
+                        reason: format!("agent exited with {}", output.status),
+                    },
+                    tail,
+                ))
+            }
+        }
+    }
+}
+
+/// Run a local Ollama model: one chat turn, then apply its `<file>` blocks.
+///
+/// This is deliberately the *simplest possible* local agent — no tools, no
+/// multi-turn loop. It reads the task (which should name the file to fix and
+/// include its current contents — see `local_prompt`), replies with whole
+/// files, and we write them. Good enough for small tasks; the multi-turn
+/// version is a later phase.
+async fn run_local(
+    model: &str,
+    task: &str,
+    workdir: &Path,
+    timeout: Duration,
+) -> Result<(AttemptOutcome, String)> {
+    let prompt = local_prompt(task);
+    let reply = match tokio::time::timeout(timeout, crate::chat_once(model, &prompt)).await {
+        Err(_elapsed) => return Ok((AttemptOutcome::TimedOut, String::new())),
+        Ok(reply) => reply?,
+    };
+
+    let blocks = patch::parse_file_blocks(&reply)
+        .context("local model reply was not valid <file> blocks")?;
+    patch::apply_file_blocks(workdir, &blocks)?;
+    Ok((AttemptOutcome::Completed, tail_of(&reply, 2000)))
+}
+
+/// The instruction wrapper that teaches a chat model the file-block protocol.
+fn local_prompt(task: &str) -> String {
+    format!(
+        "You are a coding agent. Complete this task by rewriting whole files.\n\
+         Reply ONLY with one or more blocks in exactly this format:\n\
+         <file path=\"relative/path\">\n\
+         ...complete new contents of that file...\n\
+         </file>\n\
+         No explanations outside the blocks.\n\nTASK:\n{task}"
+    )
+}
+
+/// Last `max` bytes of `s`, on a char boundary (multi-byte-safe).
+/// `pub(crate)` = visible to the rest of agon-core (the judge reuses it) but
+/// not part of the library's public API.
+pub(crate) fn tail_of(s: &str, max: usize) -> String {
+    if s.len() <= max {
+        return s.trim_end().to_string();
+    }
+    let mut start = s.len() - max;
+    // Byte-slicing a UTF-8 string mid-character panics, so nudge forward to
+    // the next character boundary first.
+    while !s.is_char_boundary(start) {
+        start += 1;
+    }
+    s[start..].trim_end().to_string()
+}
+
+/// Quote a string for `sh -c` (single-quote wrapping, POSIX style).
+fn shell_quote(s: &str) -> String {
+    // In single quotes everything is literal except ' itself, which is spelled
+    // '\'' (close quote, escaped quote, reopen quote).
+    format!("'{}'", s.replace('\'', r"'\''"))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parses_every_spec_shape() {
+        assert_eq!(
+            AgentSpec::parse("ollama:qwen3.5:9b").unwrap(),
+            AgentSpec::Local {
+                model: "qwen3.5:9b".into()
+            }
+        );
+        assert_eq!(AgentSpec::parse("claude").unwrap(), AgentSpec::Claude);
+        assert_eq!(AgentSpec::parse("codex").unwrap(), AgentSpec::Codex);
+        assert_eq!(
+            AgentSpec::parse("custom:fixer=./fix.sh").unwrap(),
+            AgentSpec::Custom {
+                name: "fixer".into(),
+                command: "./fix.sh".into()
+            }
+        );
+        assert!(AgentSpec::parse("gpt-99").is_err());
+    }
+
+    #[test]
+    fn shell_quote_defuses_injection() {
+        // A task containing quotes/metacharacters must arrive as ONE literal
+        // argument, not execute anything.
+        assert_eq!(shell_quote("fix the bug"), "'fix the bug'");
+        assert_eq!(shell_quote("don't"), r"'don'\''t'");
+    }
+
+    #[test]
+    fn tail_is_char_boundary_safe() {
+        let s = "héllo wörld".repeat(300);
+        let t = tail_of(&s, 10);
+        assert!(t.len() <= 10);
+    }
+
+    #[tokio::test]
+    async fn custom_agent_edits_files_and_completes() {
+        let tmp = tempfile::tempdir().unwrap();
+        let spec = AgentSpec::Custom {
+            name: "toucher".into(),
+            // A one-line shell "agent": ignores the task arg, writes a file.
+            command: "echo fixed > out.txt; true".into(),
+        };
+        let attempt = run(&spec, "whatever", tmp.path(), Duration::from_secs(10)).await;
+        assert!(matches!(attempt.outcome, AttemptOutcome::Completed));
+        assert!(tmp.path().join("out.txt").exists());
+    }
+
+    #[tokio::test]
+    async fn timeout_kills_a_stuck_agent() {
+        let tmp = tempfile::tempdir().unwrap();
+        let spec = AgentSpec::Custom {
+            name: "sleeper".into(),
+            // The runner appends the task as a final argument; the trailing
+            // `#` comments it out so this really runs `sleep 30` (a bare
+            // "sleep 30" would become `sleep 30 'nap'` — a usage error that
+            // exits instantly instead of hanging. Ask the git log how we know.)
+            command: "sleep 30 #".into(),
+        };
+        let started = Instant::now();
+        let attempt = run(&spec, "nap", tmp.path(), Duration::from_millis(300)).await;
+        assert!(matches!(attempt.outcome, AttemptOutcome::TimedOut));
+        // Prove we waited ~300ms, not 30s: the child really was killed.
+        assert!(started.elapsed() < Duration::from_secs(5));
+    }
+
+    #[tokio::test]
+    async fn scrubbed_env_never_reaches_children() {
+        // SAFETY-of-test note: set_var affects this test process only.
+        std::env::set_var("ANTHROPIC_API_KEY", "sk-should-never-leak");
+        let tmp = tempfile::tempdir().unwrap();
+        let spec = AgentSpec::Custom {
+            name: "leak-check".into(),
+            command: "printenv ANTHROPIC_API_KEY > leaked.txt; true".into(),
+        };
+        let attempt = run(&spec, "x", tmp.path(), Duration::from_secs(10)).await;
+        assert!(matches!(attempt.outcome, AttemptOutcome::Completed));
+        let leaked = std::fs::read_to_string(tmp.path().join("leaked.txt")).unwrap_or_default();
+        assert!(
+            leaked.trim().is_empty(),
+            "API key leaked into the child environment"
+        );
+        std::env::remove_var("ANTHROPIC_API_KEY");
+    }
+}
