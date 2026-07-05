@@ -5,7 +5,7 @@
 //! go green — or until continuing stops making sense." Each round's task is
 //! rebuilt by `feedback::rematch_prompt` from the best attempt so far, so
 //! every generation starts with fresh context plus hard evidence (the
-//! anti-"stubborn retry" design; see ROADMAP for the loops-vs-orchestration
+//! anti-"stubborn retry" design (fresh context + evidence beats one agent
 //! background).
 //!
 //! Guardrails are first-class, not an afterthought — the #1 criticism of

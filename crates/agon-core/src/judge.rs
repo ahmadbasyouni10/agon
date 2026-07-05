@@ -1,4 +1,4 @@
-//! The Judge — test-execution-first scoring (CLAUDE.md: an LLM never overrides
+//! The Judge — test-execution-first scoring (an LLM never overrides
 //! a hard test result).
 //!
 //! The judge answers one question per contender: *run the repo's real test
@@ -21,9 +21,9 @@ pub struct TestReport {
     /// test runner, even ones we can't parse.
     pub exit_ok: bool,
     /// Parsed `(passed, failed)` counts when the output format is one we
-    /// understand (currently cargo; pytest is Exercise 1 in LEARN.md).
+    /// understand (currently cargo; pytest is a guided exercise, see exercises.rs).
     pub counts: Option<(u32, u32)>,
-    /// Last chunk of output — the evidence quoted in verdicts and (in Phase 4)
+    /// Last chunk of output — the evidence quoted in verdicts and (in multi-round mode)
     /// fed back into the next generation's prompts.
     pub tail: String,
     pub duration: Duration,

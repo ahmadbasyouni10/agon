@@ -12,10 +12,10 @@
 //! Whole-file replacement (instead of unified diffs) is deliberate: small local
 //! models frequently emit diffs with wrong line numbers/context that `git apply`
 //! rejects, but they can usually reproduce a full small file correctly. The
-//! trade-off (documented in DECISIONS.md): this protocol suits small tasks and
+//! trade-off: this protocol suits small tasks and
 //! small files, which is exactly Agon's starting scope.
 //!
-//! SECURITY: agent output is untrusted (CLAUDE.md rule). A malicious or confused
+//! SECURITY: agent output is untrusted. A malicious or confused
 //! model could say `path="../../.ssh/authorized_keys"` — so every path is
 //! validated to stay inside the worktree before we write anything.
 

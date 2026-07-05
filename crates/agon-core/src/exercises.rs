@@ -1,16 +1,16 @@
-//! YOUR exercises. Three functions, bodies left as `todo!()`.
+//! Guided contributor exercises — three functions left as `todo!()`.
 //!
-//! The tests for each one are already written below but marked `#[ignore]`, so
-//! `cargo test` stays green until you're ready. To work on one:
+//! A friendly on-ramp for learning the codebase: each is a small, real
+//! improvement with a pre-written test (marked `#[ignore]` so `cargo test`
+//! stays green until you start). To work on one:
 //!
 //! ```text
-//! cargo test exercises -- --ignored        # run ONLY your exercise tests
+//! cargo test exercises -- --ignored        # run ONLY the exercise tests
 //! ```
 //!
-//! Implement until they pass, then delete the `#[ignore]` lines and commit.
-//! Full guidance + hints per exercise are in LEARN.md §6. `todo!()` compiles
-//! fine but panics if called — that's why nothing on the main race path calls
-//! these yet; wiring them in afterwards is part of each exercise.
+//! Implement until it passes, remove the `#[ignore]`, then wire it into the
+//! engine as noted on each function. `todo!()` compiles but panics if called,
+//! which is why nothing on the main race path depends on these yet.
 
 /// EXERCISE 1 — pytest parser (difficulty: warm-up, ~15 lines)
 ///
@@ -30,7 +30,7 @@
 /// as a fallback when `parse_cargo_counts` returns `None`.
 pub fn parse_pytest_counts(output: &str) -> Option<(u32, u32)> {
     let _ = output;
-    todo!("Exercise 1 — see LEARN.md §6.1")
+    todo!("Exercise 1 — see the doc comment above this function")
 }
 
 /// EXERCISE 2 — generalize the env scrub (difficulty: easy, teaches iterators)
@@ -44,12 +44,12 @@ pub fn parse_pytest_counts(output: &str) -> Option<(u32, u32)> {
 /// matches, instead of just the fixed list.
 pub fn is_sensitive_env_var(name: &str) -> bool {
     let _ = name;
-    todo!("Exercise 2 — see LEARN.md §6.2")
+    todo!("Exercise 2 — see the doc comment above this function")
 }
 
 /// EXERCISE 3 — the rematch prompt (difficulty: medium)
 ///
-/// UPDATE: Phase 4 got built and needed a working prompt, so a reference
+/// UPDATE: the loop got built and needed a working prompt, so a reference
 /// implementation now exists in `feedback.rs`. DO NOT read it first. Write
 /// yours here, make the tests pass, THEN diff against `feedback::rematch_prompt`
 /// — if yours reads better, swap it into the loop and rerun the evolve tests.
@@ -69,7 +69,7 @@ pub fn is_sensitive_env_var(name: &str) -> bool {
 /// prompt Agon will use. `String::push_str` or `format!` — your call.
 pub fn build_rematch_prompt(task: &str, best_patch: &str, failing_tail: &str) -> String {
     let _ = (task, best_patch, failing_tail);
-    todo!("Exercise 3 — see LEARN.md §6.3")
+    todo!("Exercise 3 — see the doc comment above this function")
 }
 
 #[cfg(test)]

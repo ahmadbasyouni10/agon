@@ -150,7 +150,7 @@ frontends (`agon-cli`) are separate crates joined only by an event channel.
 
 ## Status
 
-Active. Phases 1–6 of the [roadmap](ROADMAP.md) are built: worktree isolation,
+Active. All core phases are built: worktree isolation,
 agents, judge, parallel race, evolutionary loop, config/init/JSON/history,
 Elo leaderboard, TUI cockpit. Coming: OpenSkill ratings, AI quality rubric on
 exact ties (subscription/local only), flaky-test rerun, release binaries.

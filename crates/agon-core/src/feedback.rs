@@ -4,11 +4,10 @@
 //! re-attempting the same broken idea with no new information. Agon's answer
 //! is *selection with evidence*: every round after the first, agents receive
 //! the best attempt so far AND the exact test failure it still produces. Fresh
-//! context + hard evidence + competition — that's the whole Phase-4 thesis.
+//! context + hard evidence + competition — that's the whole loop thesis.
 //!
-//! NOTE for Ahmad: Exercise 3 in `exercises.rs` asks you to design this same
-//! prompt yourself. Write yours WITHOUT reading this file first, then compare —
-//! and if yours reads better, swap it in here. Prompt design is product design.
+//! (`exercises.rs` includes designing this prompt as a guided exercise; this is
+//! the reference implementation.)
 
 use crate::race::Verdict;
 

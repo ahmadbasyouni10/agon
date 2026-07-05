@@ -88,7 +88,7 @@ enum Cmd {
         force: bool,
     },
     /// Skill ratings across every race you've run — who actually wins on
-    /// YOUR code. (Elo v1; OpenSkill port is Ahmad's Phase-5 exercise.)
+    /// your code. (Elo v1; an OpenSkill port is a guided exercise.)
     Leaderboard,
     /// Zero-setup proof the whole machine works: builds a throwaway repo with
     /// a failing check and races three scripted agents on it.

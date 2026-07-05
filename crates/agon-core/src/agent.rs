@@ -4,9 +4,9 @@
 //! the work is its own business. The provider list is an `enum` dispatched by
 //! `match`, NOT `Box<dyn Agent>` — Rust's native `async fn` in traits isn't
 //! dyn-compatible, and the enum keeps every supported provider visible in one
-//! place (CLAUDE.md / DECISIONS.md).
+//! place.
 //!
-//! Money rules (CLAUDE.md, non-negotiable):
+//! Money rules (non-negotiable):
 //! - `Local` (Ollama) is free and the default.
 //! - `Claude`/`Codex` shell out to the *official CLIs*, which use the user's
 //!   already-authenticated subscription. We never reimplement their OAuth.
@@ -240,7 +240,7 @@ async fn run_local(
 /// penalizes bloat (diff size ranks above speed), so every agent must hear the
 /// same "write it like a senior engineer" brief or the comparison is rigged.
 /// This is prompting-side quality; measuring-side quality (lint tier, LLM
-/// rubric on ties) is tracked in ROADMAP Phase 4.5.
+/// rubric on ties) is planned future work.
 pub fn styled_task(task: &str) -> String {
     format!(
         "{task}\n\n\
