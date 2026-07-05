@@ -135,6 +135,23 @@ enum Cmd {
         #[arg(long)]
         json: bool,
     },
+    /// Red-team: agents compete to BREAK your code by writing a failing test
+    /// that exposes a bug or edge case. Answers "is this actually robust?".
+    Verify {
+        /// Optional focus (e.g. "the auth and input-validation paths").
+        brief: Option<String>,
+        #[arg(long, default_value = ".")]
+        repo: PathBuf,
+        /// Attacking agents (defaults to your configured/claude+qwen).
+        #[arg(long)]
+        agents: Option<String>,
+        /// Test command that runs the (existing + attacker's) tests.
+        #[arg(long)]
+        test_cmd: Option<String>,
+        /// Machine-readable JSON on stdout.
+        #[arg(long)]
+        json: bool,
+    },
     /// Detect this repo's test/lint commands and write a starter .agon.toml.
     Init {
         #[arg(long, default_value = ".")]
@@ -275,6 +292,15 @@ async fn main() -> Result<()> {
             json,
         } => {
             tdd_command(task, repo, agents, test_cmd, author, apply, json).await?;
+        }
+        Cmd::Verify {
+            brief,
+            repo,
+            agents,
+            test_cmd,
+            json,
+        } => {
+            verify_command(brief, repo, agents, test_cmd, json).await?;
         }
         Cmd::Init { repo, force } => {
             let repo = repo.canonicalize().context("repo path does not exist")?;
@@ -734,6 +760,85 @@ async fn tdd_command(
         },
     )
     .await
+}
+
+/// `agon verify` — red-team mode. Agents race to write a test that breaks the
+/// current code; the cleanest exploit wins.
+async fn verify_command(
+    brief: Option<String>,
+    repo: PathBuf,
+    agents: Option<String>,
+    test_cmd: Option<String>,
+    json: bool,
+) -> Result<()> {
+    let repo = repo.canonicalize().context("repo path does not exist")?;
+    preflight_repo(&repo)?;
+    let r = config::resolve(&repo, agents, test_cmd, None, None, Some(1))?;
+    let attackers = parse_contenders(&r.agents)?;
+    ensure_unique_agent_names(&attackers)?;
+    let task = match &brief {
+        Some(b) => format!("{}\n\nFOCUS: {b}", agon_core::verify::ATTACK_BRIEF),
+        None => agon_core::verify::ATTACK_BRIEF.to_string(),
+    };
+    let cfg = RaceConfig {
+        task,
+        agents: attackers,
+        test_cmd: r.test_cmd,
+        lint_cmd: None,
+        baseline: true,
+        agent_timeout: Duration::from_secs(r.timeout_secs),
+        test_timeout: Duration::from_secs(r.timeout_secs),
+    };
+
+    if !json {
+        println!("red-teaming with {} agent(s)…\n", cfg.agents.len());
+    }
+    let (tx, mut rx) = mpsc::channel::<RaceEvent>(64);
+    let repo2 = repo.clone();
+    let handle = tokio::spawn(async move { agon_core::verify::run_verify(&repo2, cfg, tx).await });
+    while let Some(ev) = rx.recv().await {
+        print_event(ev, json);
+    }
+    let report = handle.await.context("verify task panicked")??;
+
+    if json {
+        #[derive(serde::Serialize)]
+        struct J<'a> {
+            baseline_green: bool,
+            survivors: usize,
+            breakers: &'a [agon_core::race::Verdict],
+        }
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&J {
+                baseline_green: report.baseline_green,
+                survivors: report.survivors,
+                breakers: &report.breakers,
+            })?
+        );
+        return Ok(());
+    }
+
+    println!("\n=== RED-TEAM RESULT ===");
+    if report.breakers.is_empty() {
+        println!(
+            "✓ your code held up — none of the {} agent(s) found a failing case",
+            report.survivors
+        );
+    } else {
+        println!(
+            "🔴 {} agent(s) broke it ({} held up). Cleanest exploit — {}:",
+            report.breakers.len(),
+            report.survivors,
+            report.breakers[0].agent
+        );
+        let best = &report.breakers[0];
+        println!("\n{}", best.patch.trim_end());
+        if !best.test_tail.trim().is_empty() {
+            println!("\nfailure:\n{}", best.test_tail.trim_end());
+        }
+    }
+    Ok(())
 }
 
 /// Run the test command once against HEAD (in a throwaway worktree) to capture
