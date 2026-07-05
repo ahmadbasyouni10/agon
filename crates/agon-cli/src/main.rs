@@ -224,6 +224,22 @@ async fn main() -> Result<()> {
                     })?
                 );
             }
+
+            // Nudge, not an auto-loop: default is a single cheap round, but if
+            // nobody passed we tell the user the loop exists rather than
+            // silently spending 3x their credits by default. Only fires for a
+            // one-round human run whose winner is red (multi-round already
+            // iterated; --json output stays pure).
+            let winner_green = best_outcome
+                .winner()
+                .map(|w| w.score.green)
+                .unwrap_or(false);
+            if !json && r.rounds <= 1 && !winner_green {
+                eprintln!(
+                    "\nno agent passed the tests — rerun with --rounds 3 to let them iterate \
+                     (each round sees the best attempt so far + the failing output)"
+                );
+            }
         }
         Cmd::Init { repo, force } => {
             let repo = repo.canonicalize().context("repo path does not exist")?;
