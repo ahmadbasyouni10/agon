@@ -79,6 +79,33 @@ enum Cmd {
         #[arg(long, conflicts_with_all = ["json", "apply", "save_patch"])]
         tui: bool,
     },
+    /// Zero-config: find what's failing in this repo and race agents to fix it.
+    ///
+    /// The daily driver — no task string to write. agon runs your test command,
+    /// captures the failure, and hands the agents "make these pass" plus the
+    /// exact error. Add an optional hint for extra context.
+    Fix {
+        /// Optional extra context (e.g. "the timezone handling is off").
+        hint: Option<String>,
+        /// Repo to fix in (defaults to the current directory).
+        #[arg(long, default_value = ".")]
+        repo: PathBuf,
+        /// Comma-separated agents (defaults to your configured/claude+qwen).
+        #[arg(long)]
+        agents: Option<String>,
+        /// Test command (defaults to config or auto-detected).
+        #[arg(long)]
+        test_cmd: Option<String>,
+        /// Evolutionary rounds (fix defaults to 2 — one iteration if needed).
+        #[arg(long)]
+        rounds: Option<u32>,
+        /// Apply the winning patch if GREEN.
+        #[arg(long)]
+        apply: bool,
+        /// Machine-readable JSON on stdout.
+        #[arg(long)]
+        json: bool,
+    },
     /// Detect this repo's test/lint commands and write a starter .agon.toml.
     Init {
         #[arg(long, default_value = ".")]
@@ -178,87 +205,30 @@ async fn main() -> Result<()> {
                 return Ok(());
             }
 
-            // Single round and multi-round return different outcome types, but
-            // both stream the same events and end in one RaceOutcome to report:
-            // the best round's. (For rounds=1, that IS the only round.)
-            let (best_outcome, rounds_run, stop_reason) = if r.rounds <= 1 {
-                (race_with_live_output(&repo, cfg, json).await?, 1, None)
-            } else {
-                let (o, n, why) = evolve_with_live_output(&repo, cfg, r.rounds, json).await?;
-                (o, n, Some(why))
-            };
-
-            // Bookkeeping never fails a race: history + ratings are best-effort.
-            if let Err(err) = history::append(&repo, &task, rounds_run, &best_outcome) {
-                eprintln!("(history not recorded: {err:#})");
-            }
-            if let Err(err) = record_ratings(&repo, &best_outcome) {
-                eprintln!("(ratings not updated: {err:#})");
-            }
-
-            // Save + apply happen in BOTH modes (a verified bug was that
-            // --json silently dropped them). In json mode the patch is saved
-            // quietly and the human-facing podium is replaced by JSON.
-            let patch_file = if json {
-                save_winner_patch(&best_outcome, save_patch.as_deref())?
-            } else {
-                report(&best_outcome, save_patch.as_deref())?
-            };
-            // apply_winner is SILENT (returns who was applied, or None); the
-            // caller decides where the message goes — a stray println! here
-            // would corrupt --json stdout (a bug the e2e gauntlet caught).
-            let applied = if apply || r.auto_apply_green {
-                let who = apply_winner(&best_outcome, &repo)?;
-                if let Some(agent) = &who {
-                    if json {
-                        eprintln!("applied {agent}'s patch to {}", repo.display());
-                    } else {
-                        println!("applied {agent}'s patch to {}", repo.display());
-                    }
-                }
-                who
-            } else {
-                None
-            };
-
-            if json {
-                #[derive(serde::Serialize)]
-                struct JsonReport<'a> {
-                    task: &'a str,
-                    rounds_run: usize,
-                    stop_reason: &'a Option<agon_core::evolve::StopReason>,
-                    patch_file: Option<String>,
-                    applied: Option<String>,
-                    outcome: &'a RaceOutcome,
-                }
-                println!(
-                    "{}",
-                    serde_json::to_string_pretty(&JsonReport {
-                        task: &task,
-                        rounds_run,
-                        stop_reason: &stop_reason,
-                        patch_file: patch_file.map(|p| p.display().to_string()),
-                        applied,
-                        outcome: &best_outcome,
-                    })?
-                );
-            }
-
-            // Nudge, not an auto-loop: default is a single cheap round, but if
-            // nobody passed we tell the user the loop exists rather than
-            // silently spending 3x their credits by default. Only fires for a
-            // one-round human run whose winner is red (multi-round already
-            // iterated; --json output stays pure).
-            let winner_green = best_outcome
-                .winner()
-                .map(|w| w.score.green)
-                .unwrap_or(false);
-            if !json && r.rounds <= 1 && !winner_green {
-                eprintln!(
-                    "\nno agent passed the tests — rerun with --rounds 3 to let them iterate \
-                     (each round sees the best attempt so far + the failing output)"
-                );
-            }
+            run_headless(
+                &repo,
+                cfg,
+                HeadlessOpts {
+                    task,
+                    rounds: r.rounds,
+                    json,
+                    apply,
+                    auto_apply_green: r.auto_apply_green,
+                    save_patch,
+                },
+            )
+            .await?;
+        }
+        Cmd::Fix {
+            hint,
+            repo,
+            agents,
+            test_cmd,
+            rounds,
+            apply,
+            json,
+        } => {
+            fix_command(hint, repo, agents, test_cmd, rounds, apply, json).await?;
         }
         Cmd::Init { repo, force } => {
             let repo = repo.canonicalize().context("repo path does not exist")?;
@@ -307,6 +277,185 @@ async fn main() -> Result<()> {
         Cmd::DemoWorktrees => demo_worktrees().await?,
     }
     Ok(())
+}
+
+/// Everything the shared headless runner needs. Both `race` (non-TUI) and
+/// `fix` funnel through `run_headless` so the report/apply/history/ratings/
+/// nudge behavior is identical and only lives in one place.
+struct HeadlessOpts {
+    task: String,
+    rounds: u32,
+    json: bool,
+    apply: bool,
+    auto_apply_green: bool,
+    save_patch: Option<PathBuf>,
+}
+
+/// Run a configured race/evolve headlessly, then record, save, apply, and
+/// report it. The single source of truth for what a non-TUI run does.
+async fn run_headless(repo: &std::path::Path, cfg: RaceConfig, opts: HeadlessOpts) -> Result<()> {
+    // One round vs many: same event stream, both collapse to the best outcome.
+    let (best_outcome, rounds_run, stop_reason) = if opts.rounds <= 1 {
+        (race_with_live_output(repo, cfg, opts.json).await?, 1, None)
+    } else {
+        let (o, n, why) = evolve_with_live_output(repo, cfg, opts.rounds, opts.json).await?;
+        (o, n, Some(why))
+    };
+
+    // Bookkeeping is best-effort — it never fails a race.
+    if let Err(err) = history::append(repo, &opts.task, rounds_run, &best_outcome) {
+        eprintln!("(history not recorded: {err:#})");
+    }
+    if let Err(err) = record_ratings(repo, &best_outcome) {
+        eprintln!("(ratings not updated: {err:#})");
+    }
+
+    // Save + apply in BOTH modes; --json keeps stdout pure (progress on stderr).
+    let patch_file = if opts.json {
+        save_winner_patch(&best_outcome, opts.save_patch.as_deref())?
+    } else {
+        report(&best_outcome, opts.save_patch.as_deref())?
+    };
+    let applied = if opts.apply || opts.auto_apply_green {
+        let who = apply_winner(&best_outcome, repo)?;
+        if let Some(agent) = &who {
+            if opts.json {
+                eprintln!("applied {agent}'s patch to {}", repo.display());
+            } else {
+                println!("applied {agent}'s patch to {}", repo.display());
+            }
+        }
+        who
+    } else {
+        None
+    };
+
+    if opts.json {
+        #[derive(serde::Serialize)]
+        struct JsonReport<'a> {
+            task: &'a str,
+            rounds_run: usize,
+            stop_reason: &'a Option<agon_core::evolve::StopReason>,
+            patch_file: Option<String>,
+            applied: Option<String>,
+            outcome: &'a RaceOutcome,
+        }
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&JsonReport {
+                task: &opts.task,
+                rounds_run,
+                stop_reason: &stop_reason,
+                patch_file: patch_file.map(|p| p.display().to_string()),
+                applied,
+                outcome: &best_outcome,
+            })?
+        );
+    }
+
+    // Nudge toward the loop when a single round left everything red.
+    let winner_green = best_outcome.winner().map(|w| w.score.green).unwrap_or(false);
+    if !opts.json && opts.rounds <= 1 && !winner_green {
+        eprintln!(
+            "\nno agent passed the tests — rerun with --rounds 3 to let them iterate \
+             (each round sees the best attempt so far + the failing output)"
+        );
+    }
+    Ok(())
+}
+
+/// `agon fix` — the zero-config daily driver. Detects the failing test command,
+/// captures the failure, turns it into a task, and races agents to fix it.
+async fn fix_command(
+    hint: Option<String>,
+    repo: PathBuf,
+    agents: Option<String>,
+    test_cmd: Option<String>,
+    rounds: Option<u32>,
+    apply: bool,
+    json: bool,
+) -> Result<()> {
+    let repo = repo.canonicalize().context("repo path does not exist")?;
+    preflight_repo(&repo)?;
+    // `fix` defaults to 2 rounds (one iteration if the first attempt misses).
+    let r = config::resolve(&repo, agents, test_cmd, None, None, rounds.or(Some(2)))?;
+    let agents = r
+        .agents
+        .split(',')
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(AgentSpec::parse)
+        .collect::<Result<Vec<_>>>()?;
+    ensure_unique_agent_names(&agents)?;
+
+    // Probe HEAD to find the failure the agents must fix.
+    if !json {
+        eprintln!("checking what's failing…");
+    }
+    let report = probe_head_tests(&repo, &r.test_cmd, Duration::from_secs(r.timeout_secs)).await?;
+    if report.exit_ok {
+        let msg = "nothing is failing on HEAD — agon fix has nothing to do";
+        if json {
+            println!("{{\"nothing_to_fix\": true}}");
+        } else {
+            println!("✓ {msg}");
+        }
+        return Ok(());
+    }
+
+    // Build the task from the real failure + optional hint.
+    let task = match &hint {
+        Some(h) => format!(
+            "{h}\n\nMake the failing tests pass. The test command `{}` currently fails with:\n\n{}",
+            r.test_cmd, report.tail
+        ),
+        None => format!(
+            "Make the failing tests pass. The test command `{}` currently fails with:\n\n{}",
+            r.test_cmd, report.tail
+        ),
+    };
+
+    let cfg = RaceConfig {
+        task: task.clone(),
+        agents,
+        test_cmd: r.test_cmd,
+        lint_cmd: r.lint_cmd,
+        baseline: true,
+        agent_timeout: Duration::from_secs(r.timeout_secs),
+        test_timeout: Duration::from_secs(r.timeout_secs),
+    };
+    run_headless(
+        &repo,
+        cfg,
+        HeadlessOpts {
+            task,
+            rounds: r.rounds,
+            json,
+            apply,
+            auto_apply_green: r.auto_apply_green,
+            save_patch: None,
+        },
+    )
+    .await
+}
+
+/// Run the test command once against HEAD (in a throwaway worktree) to capture
+/// the current failure. Shared shape with the race's own baseline.
+async fn probe_head_tests(
+    repo: &std::path::Path,
+    test_cmd: &str,
+    timeout: Duration,
+) -> Result<agon_core::judge::TestReport> {
+    let base = worktree::head_sha(repo).await?;
+    let home = std::env::var("HOME").context("HOME is not set")?;
+    let runs = PathBuf::from(&home).join(".agon/runs");
+    std::fs::create_dir_all(&runs).ok();
+    let path = runs.join(format!("{}-fixprobe", std::process::id()));
+    let branch = format!("agon/fixprobe-{}", std::process::id());
+    worktree::cleanup(repo, &path, &branch);
+    let guard = WorktreeGuard::create(repo, &path, &branch, &base).await?;
+    agon_core::judge::run_tests(test_cmd, guard.path(), timeout).await
+    // guard drops here → probe worktree removed.
 }
 
 /// On Ctrl-C, reap every in-flight agent process group and worktree before
