@@ -104,10 +104,52 @@ fn labeled_count(s: &str, label: &str) -> Option<u32> {
     })
 }
 
+/// Run a lint command in `workdir` and return its warning count.
+///
+/// Unlike `run_tests` this keeps the FULL output (counting on a truncated
+/// tail would under-count), and a lint command that errors or times out is
+/// reported as u32::MAX warnings — a contender whose lint step exploded
+/// should rank below one that linted clean, not tie with it.
+pub async fn run_lint(lint_cmd: &str, workdir: &Path, timeout: Duration) -> Result<u32> {
+    let child = Command::new("sh")
+        .args(["-c", lint_cmd])
+        .current_dir(workdir)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .kill_on_drop(true)
+        .spawn()
+        .with_context(|| format!("could not spawn lint command: {lint_cmd}"))?;
+
+    let output = match tokio::time::timeout(timeout, child.wait_with_output()).await {
+        Err(_elapsed) => return Ok(u32::MAX),
+        Ok(output) => output.context("failed waiting for the lint command")?,
+    };
+    let mut combined = String::from_utf8_lossy(&output.stdout).into_owned();
+    combined.push_str(&String::from_utf8_lossy(&output.stderr));
+    if !output.status.success() {
+        return Ok(u32::MAX);
+    }
+    Ok(count_warnings(&combined))
+}
+
+/// Count lint warnings in linter output (cargo clippy, eslint, ...).
+///
+/// Heuristic on purpose: a line starting with "warning" is one warning. Cargo
+/// also prints a summary line ("warning: `x` generated 3 warnings") which this
+/// over-counts by one — harmless, because the judge only ever COMPARES counts
+/// produced by the same rule. Fairness needs consistency, not precision.
+pub fn count_warnings(output: &str) -> u32 {
+    output
+        .lines()
+        .filter(|l| l.trim_start().starts_with("warning"))
+        .count() as u32
+}
+
 /// Everything the ranking needs to know about one contender's attempt.
 ///
 /// Field order mirrors judging priority — see `cmp_scores`.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
 pub struct Score {
     /// Tier 0: the agent actually produced an attempt (didn't crash/time out).
     pub attempted: bool,
@@ -116,15 +158,20 @@ pub struct Score {
     /// Tier 2: parsed test counts, when available.
     pub passed: u32,
     pub failed: u32,
-    /// Tier 3: total changed lines (added + removed). Smaller is better —
+    /// Tier 3: lint warnings (0 when no lint command is configured — the same
+    /// rule for every contender, so it never skews a race). Cleanliness ranks
+    /// ABOVE diff size: a slightly bigger clean fix beats a compact lint-fest.
+    pub lint_warnings: u32,
+    /// Tier 4: total changed lines (added + removed). Smaller is better —
     /// a surgical fix beats a rewrite that happens to pass.
     pub diff_lines: u64,
-    /// Tier 4: wall-clock milliseconds. Final tie-breaker only.
+    /// Tier 5: wall-clock milliseconds. Final tie-breaker only.
     pub duration_ms: u128,
 }
 
 /// The published ranking function. Strict priority order, no weights to argue
-/// about: attempted > green > fewer failed > more passed > smaller diff > faster.
+/// about: attempted > green > fewer failed > more passed > fewer lint warnings
+/// > smaller diff > faster.
 ///
 /// Returns `Ordering::Less` when `a` is BETTER than `b` (so `sort_by` puts the
 /// best contender first). Manual `impl` instead of `#[derive(Ord)]` because
@@ -135,6 +182,7 @@ pub fn cmp_scores(a: &Score, b: &Score) -> Ordering {
         .then(b.green.cmp(&a.green)) // green first
         .then(a.failed.cmp(&b.failed)) // fewer failures first
         .then(b.passed.cmp(&a.passed)) // more passes first
+        .then(a.lint_warnings.cmp(&b.lint_warnings)) // cleaner first
         .then(a.diff_lines.cmp(&b.diff_lines)) // smaller diff first
         .then(a.duration_ms.cmp(&b.duration_ms)) // faster first
 }
@@ -153,8 +201,13 @@ pub fn explain(score: &Score) -> String {
             score.passed, score.failed
         ),
     };
+    let lint = if score.lint_warnings > 0 {
+        format!(" · {} lint warnings", score.lint_warnings)
+    } else {
+        String::new()
+    };
     format!(
-        "{tests} · {} changed lines · {:.1}s",
+        "{tests}{lint} · {} changed lines · {:.1}s",
         score.diff_lines,
         score.duration_ms as f64 / 1000.0
     )
@@ -194,9 +247,38 @@ test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; fini
             green: true,
             passed: 2,
             failed: 0,
+            lint_warnings: 0,
             diff_lines: 10,
             duration_ms: 5_000,
         }
+    }
+
+    #[test]
+    fn warnings_counter_counts_warning_lines() {
+        let out =
+            "warning: unused variable `x`\n --> src/a.rs\nwarning: `demo` generated 1 warning\n";
+        assert_eq!(count_warnings(out), 2);
+        assert_eq!(count_warnings("all clean"), 0);
+    }
+
+    #[test]
+    fn cleaner_code_beats_smaller_diff() {
+        // Both green with equal test counts: fewer lint warnings wins even
+        // against a smaller diff — cleanliness ranks above surgical size.
+        let clean_but_bigger = Score {
+            lint_warnings: 0,
+            diff_lines: 40,
+            ..base_score()
+        };
+        let lint_fest_tiny = Score {
+            lint_warnings: 7,
+            diff_lines: 2,
+            ..base_score()
+        };
+        assert_eq!(
+            cmp_scores(&clean_but_bigger, &lint_fest_tiny),
+            Ordering::Less
+        );
     }
 
     #[test]

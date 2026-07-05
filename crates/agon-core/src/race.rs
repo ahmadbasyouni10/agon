@@ -25,21 +25,57 @@ pub struct RaceConfig {
     pub agents: Vec<AgentSpec>,
     /// Shell command the judge runs in each worktree, e.g. `cargo test`.
     pub test_cmd: String,
+    /// Optional lint command (e.g. `cargo clippy`); its warning count is a
+    /// judging tier. None = the lint tier is 0 for everyone (a no-op).
+    pub lint_cmd: Option<String>,
+    /// Run the test command on the BASE commit first, so the verdict can say
+    /// what was already broken before any agent touched anything. Costs one
+    /// extra test run; multi-round callers only enable it on round 1.
+    pub baseline: bool,
     pub agent_timeout: Duration,
     pub test_timeout: Duration,
 }
 
-/// Live progress, sent as things happen. The CLI prints these; a future TUI
-/// will render them as a bracket.
+/// How the world looked before any agent touched it.
+#[derive(Debug, Clone, serde::Serialize)]
+pub struct Baseline {
+    pub green: bool,
+    pub passed: u32,
+    pub failed: u32,
+}
+
+/// Live progress, sent as things happen. The CLI prints these; the TUI
+/// renders the same stream as a bracket.
 #[derive(Debug)]
 pub enum RaceEvent {
-    Started { agent: String },
-    AgentFinished { agent: String, summary: String },
-    Judged { agent: String, summary: String },
+    /// Baseline test run (before any agent) finished.
+    BaselineChecked {
+        summary: String,
+    },
+    Started {
+        agent: String,
+    },
+    AgentFinished {
+        agent: String,
+        summary: String,
+    },
+    Judged {
+        agent: String,
+        summary: String,
+    },
+    /// Multi-round (evolve) markers, so one event stream tells the whole story.
+    RoundStarted {
+        round: u32,
+        of: u32,
+    },
+    RoundEnded {
+        round: u32,
+        best: String,
+    },
 }
 
 /// One contender's final, judged result.
-#[derive(Debug)]
+#[derive(Debug, serde::Serialize)]
 pub struct Verdict {
     pub agent: String,
     pub score: Score,
@@ -52,9 +88,11 @@ pub struct Verdict {
 }
 
 /// A finished race: verdicts sorted best-first, plus the base everyone raced from.
-#[derive(Debug)]
+#[derive(Debug, serde::Serialize)]
 pub struct RaceOutcome {
     pub base: String,
+    /// What the tests said BEFORE any agent ran (None if baseline was off).
+    pub baseline: Option<Baseline>,
     /// Ranked best → worst by `judge::cmp_scores`.
     pub verdicts: Vec<Verdict>,
 }
@@ -83,6 +121,36 @@ pub async fn run_race(
 
     let runs_root = runs_dir()?;
     std::fs::create_dir_all(&runs_root).context("could not create ~/.agon/runs")?;
+
+    // Baseline: run the tests once on the untouched base, in its own throwaway
+    // worktree (the user's checkout may be dirty — the base commit is the
+    // truth). Now a verdict can distinguish "fixed the broken test" from
+    // "everything already passed and this agent changed nothing important".
+    let baseline = if cfg.baseline {
+        let path = runs_root.join(format!("{}-baseline", std::process::id()));
+        let branch = format!("agon/run-{}/baseline", std::process::id());
+        worktree::cleanup(repo, &path, &branch);
+        let guard = WorktreeGuard::create(repo, &path, &branch, &base).await?;
+        let report = judge::run_tests(&cfg.test_cmd, guard.path(), cfg.test_timeout).await?;
+        let (passed, failed) = report.counts.unwrap_or((0, 0));
+        let baseline = Baseline {
+            green: report.exit_ok,
+            passed,
+            failed,
+        };
+        events
+            .send(RaceEvent::BaselineChecked {
+                summary: format!(
+                    "baseline is {} ({passed} passed, {failed} failed)",
+                    if baseline.green { "GREEN" } else { "RED" }
+                ),
+            })
+            .await
+            .ok();
+        Some(baseline)
+    } else {
+        None
+    };
 
     // A JoinSet is "a bag of running tasks you can drain in completion order".
     // Each spawned future must be `'static` (it may outlive this stack frame),
@@ -119,7 +187,11 @@ pub async fn run_race(
     }
 
     verdicts.sort_by(|a, b| judge::cmp_scores(&a.score, &b.score));
-    Ok(RaceOutcome { base, verdicts })
+    Ok(RaceOutcome {
+        base,
+        baseline,
+        verdicts,
+    })
 }
 
 /// One contender's full journey: worktree → attempt → judge → verdict.
@@ -154,12 +226,16 @@ async fn run_one(
     // Judge even failed attempts: `attempted: false` ranks them last with an
     // honest explanation instead of silently dropping them from the results.
     let attempted = matches!(attempt.outcome, AttemptOutcome::Completed);
-    let (report, diff) = if attempted {
+    let (report, diff, lint_warnings) = if attempted {
         let report = judge::run_tests(&cfg.test_cmd, guard.path(), cfg.test_timeout).await?;
         let diff = worktree::diff_stats(guard.path(), base).await?;
-        (Some(report), Some(diff))
+        let lint_warnings = match &cfg.lint_cmd {
+            Some(lint) => judge::run_lint(lint, guard.path(), cfg.test_timeout).await?,
+            None => 0,
+        };
+        (Some(report), Some(diff), lint_warnings)
     } else {
-        (None, None)
+        (None, None, 0)
     };
 
     let (passed, failed) = report.as_ref().and_then(|r| r.counts).unwrap_or((0, 0));
@@ -168,6 +244,7 @@ async fn run_one(
         green: report.as_ref().map(|r| r.exit_ok).unwrap_or(false),
         passed,
         failed,
+        lint_warnings,
         diff_lines: diff.as_ref().map(|d| d.changed_lines).unwrap_or(0),
         duration_ms: attempt.duration.as_millis(),
     };
@@ -267,12 +344,18 @@ mod tests {
                 },
             ],
             test_cmd: "sh check.sh".into(),
+            lint_cmd: None,
+            baseline: true,
             agent_timeout: Duration::from_secs(20),
             test_timeout: Duration::from_secs(20),
         };
 
         let (tx, mut rx) = mpsc::channel(64);
         let outcome = run_race(&repo, cfg, tx).await?;
+
+        // The baseline saw the fixture's broken state before any agent ran.
+        let baseline = outcome.baseline.as_ref().expect("baseline was requested");
+        assert!(!baseline.green, "fixture starts RED by construction");
 
         // Drain events: all three contenders reported start + finish.
         let mut started = 0;

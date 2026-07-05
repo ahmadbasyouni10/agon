@@ -86,6 +86,8 @@ async fn main() -> Result<()> {
                 task,
                 agents,
                 test_cmd,
+                lint_cmd: None,
+                baseline: true,
                 agent_timeout: Duration::from_secs(timeout_secs),
                 test_timeout: Duration::from_secs(timeout_secs),
             };
@@ -121,9 +123,16 @@ async fn race_with_live_output(repo: &std::path::Path, cfg: RaceConfig) -> Resul
     // no "done" message — channel closure IS the completion signal.
     while let Some(event) = rx.recv().await {
         match event {
+            RaceEvent::BaselineChecked { summary } => println!("⚑ {summary}"),
             RaceEvent::Started { agent } => println!("▶ {agent}: started"),
             RaceEvent::AgentFinished { agent, summary } => println!("■ {agent}: {summary}"),
             RaceEvent::Judged { agent, summary } => println!("⚖ {agent}: {summary}"),
+            RaceEvent::RoundStarted { round, of } => {
+                println!("\n── ROUND {round}/{of} ──")
+            }
+            RaceEvent::RoundEnded { round, best } => {
+                println!("── round {round} best: {best} ──")
+            }
         }
     }
 
@@ -248,6 +257,8 @@ async fn demo_race() -> Result<()> {
     println!("demo project: greeting.txt says 'goodbye', check.sh wants 'hello agon'\n");
     let cfg = RaceConfig {
         task: "make check.sh pass".into(),
+        lint_cmd: None,
+        baseline: true,
         agents: vec![
             AgentSpec::Custom {
                 name: "surgical-sam".into(),
