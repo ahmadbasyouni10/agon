@@ -1,0 +1,164 @@
+//! Persistent skill ratings — "which agent actually wins on YOUR codebase?"
+//!
+//! v1 is classic Elo, applied pairwise down the podium: the winner "beat"
+//! everyone ranked below it, second place beat everyone below it, and so on.
+//! Simple, battle-tested, and easy to reason about.
+//!
+//! ┌───────────────────────────────────────────────────────────────────┐
+//! │ AHMAD'S PHASE-5 EXERCISE: port OpenSkill (the Weng-Lin math you    │
+//! │ shipped for NeetCode Versus PR3) and replace Elo here. The seam is │
+//! │ `update_from_ranking` — same signature in, same Store out. Elo     │
+//! │ tracks one number; OpenSkill tracks (mu, sigma) and converges      │
+//! │ faster with better uncertainty handling. Your TS code is the spec. │
+//! └───────────────────────────────────────────────────────────────────┘
+
+use std::collections::BTreeMap;
+use std::path::Path;
+
+use anyhow::{Context, Result};
+use serde::{Deserialize, Serialize};
+
+const STARTING_RATING: f64 = 1000.0;
+/// Elo K-factor: how hard one result moves a rating. 32 is the classic
+/// "responsive but not twitchy" chess value.
+const K: f64 = 32.0;
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct AgentRating {
+    pub rating: f64,
+    pub races: u32,
+    pub wins: u32,
+}
+
+impl Default for AgentRating {
+    fn default() -> Self {
+        Self {
+            rating: STARTING_RATING,
+            races: 0,
+            wins: 0,
+        }
+    }
+}
+
+/// All known agents' ratings. BTreeMap (not HashMap) so the JSON file and the
+/// leaderboard iterate in a stable order — diffs of the ratings file stay
+/// readable and tests stay deterministic.
+#[derive(Debug, Default, Serialize, Deserialize)]
+pub struct Store {
+    pub agents: BTreeMap<String, AgentRating>,
+}
+
+impl Store {
+    pub fn load(path: &Path) -> Result<Self> {
+        if !path.exists() {
+            return Ok(Self::default());
+        }
+        let text = std::fs::read_to_string(path)
+            .with_context(|| format!("could not read {}", path.display()))?;
+        serde_json::from_str(&text)
+            .with_context(|| format!("corrupt ratings file {}", path.display()))
+    }
+
+    pub fn save(&self, path: &Path) -> Result<()> {
+        if let Some(parent) = path.parent() {
+            std::fs::create_dir_all(parent).ok();
+        }
+        let text = serde_json::to_string_pretty(self).context("could not serialize ratings")?;
+        std::fs::write(path, text).with_context(|| format!("could not write {}", path.display()))
+    }
+
+    /// Record one race: `ranked` is agent names, WINNER FIRST.
+    ///
+    /// Every ordered pair (i beats j for i < j) is an Elo match. Expected
+    /// score uses the logistic curve: an agent 400 points stronger is a 10:1
+    /// favorite; upsets therefore move ratings much harder than expected wins
+    /// — which is exactly why a local model beating claude on your repo would
+    /// show up fast.
+    pub fn update_from_ranking(&mut self, ranked: &[&str]) {
+        // Read all current ratings first, then apply updates from that frozen
+        // snapshot — updating in place mid-loop would let earlier pairs skew
+        // later ones within the same race.
+        let before: Vec<f64> = ranked.iter().map(|name| self.entry(name).rating).collect();
+        let mut delta = vec![0.0; ranked.len()];
+
+        for i in 0..ranked.len() {
+            for j in (i + 1)..ranked.len() {
+                let expected_i = 1.0 / (1.0 + 10f64.powf((before[j] - before[i]) / 400.0));
+                // i actually won this pair: score 1 for i, 0 for j.
+                delta[i] += K * (1.0 - expected_i);
+                delta[j] += K * (0.0 - (1.0 - expected_i));
+            }
+        }
+
+        for (ix, name) in ranked.iter().enumerate() {
+            let entry = self.entry(name);
+            entry.rating += delta[ix];
+            entry.races += 1;
+            if ix == 0 && ranked.len() > 1 {
+                entry.wins += 1;
+            }
+        }
+    }
+
+    fn entry(&mut self, name: &str) -> &mut AgentRating {
+        self.agents.entry(name.to_string()).or_default()
+    }
+
+    /// Ratings sorted best-first, for `agon leaderboard`.
+    pub fn leaderboard(&self) -> Vec<(&str, &AgentRating)> {
+        let mut rows: Vec<_> = self.agents.iter().map(|(n, r)| (n.as_str(), r)).collect();
+        rows.sort_by(|a, b| {
+            b.1.rating
+                .partial_cmp(&a.1.rating)
+                .unwrap_or(std::cmp::Ordering::Equal)
+        });
+        rows
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn winner_gains_loser_drops_upsets_move_harder() {
+        let mut store = Store::default();
+        store.update_from_ranking(&["a", "b"]);
+        let (a1, b1) = (store.agents["a"].rating, store.agents["b"].rating);
+        assert!(a1 > STARTING_RATING && b1 < STARTING_RATING);
+        // Equal ratings → expected 0.5 → each moves exactly K/2.
+        assert!((a1 - STARTING_RATING - K / 2.0).abs() < 1e-9);
+
+        // Now the upset: b (weaker on paper) beats a. b must gain MORE than
+        // the K/2 a favorite would have gained.
+        store.update_from_ranking(&["b", "a"]);
+        let b_gain = store.agents["b"].rating - b1;
+        assert!(b_gain > K / 2.0, "upsets move ratings harder");
+    }
+
+    #[test]
+    fn three_way_podium_updates_every_pair() {
+        let mut store = Store::default();
+        store.update_from_ranking(&["gold", "silver", "bronze"]);
+        let g = store.agents["gold"].rating;
+        let s = store.agents["silver"].rating;
+        let b = store.agents["bronze"].rating;
+        assert!(g > s && s > b);
+        // silver beat one and lost to one from equal footing → net zero.
+        assert!((s - STARTING_RATING).abs() < 1e-9);
+        assert_eq!(store.agents["gold"].wins, 1);
+        assert_eq!(store.agents["silver"].wins, 0);
+    }
+
+    #[test]
+    fn store_round_trips_through_disk() {
+        let tmp = tempfile::tempdir().unwrap();
+        let path = tmp.path().join("ratings.json");
+        let mut store = Store::default();
+        store.update_from_ranking(&["x", "y"]);
+        store.save(&path).unwrap();
+        let loaded = Store::load(&path).unwrap();
+        assert_eq!(loaded.agents["x"].races, 1);
+        assert!((loaded.agents["x"].rating - store.agents["x"].rating).abs() < 1e-9);
+    }
+}

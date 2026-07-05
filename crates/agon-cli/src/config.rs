@@ -1,0 +1,201 @@
+//! Configuration: flags > repo `.agon.toml` > global config > built-in defaults.
+//!
+//! The rule is boring on purpose: more specific always wins, and every knob
+//! has a working default so `agon race "task"` needs zero setup. `agon init`
+//! writes the repo file by *detecting* the project type — the "it just knew
+//! my test command" moment is the cheapest good first impression a CLI can buy.
+
+use std::path::{Path, PathBuf};
+
+use anyhow::{Context, Result};
+use serde::{Deserialize, Serialize};
+
+pub const DEFAULT_AGENTS: &str = "claude,ollama:qwen3.5:9b";
+pub const DEFAULT_TEST_CMD: &str = "cargo test";
+pub const DEFAULT_TIMEOUT_SECS: u64 = 300;
+pub const DEFAULT_ROUNDS: u32 = 1;
+
+/// What a config FILE may contain. Every field optional — a file that sets
+/// only `test_cmd` is valid and everything else falls through to the next
+/// layer. (`Option` + merge is the whole layering mechanism.)
+#[derive(Debug, Default, Clone, Serialize, Deserialize)]
+pub struct FileConfig {
+    /// Comma-separated agent specs, same syntax as `--agents`.
+    pub agents: Option<String>,
+    pub test_cmd: Option<String>,
+    pub lint_cmd: Option<String>,
+    pub timeout_secs: Option<u64>,
+    pub rounds: Option<u32>,
+    /// What happens to a green winner's patch: "never" (save only),
+    /// "green-only" (auto-apply when green). The CLI --apply flag overrides.
+    pub apply: Option<String>,
+}
+
+impl FileConfig {
+    fn load(path: &Path) -> Result<Self> {
+        let text = std::fs::read_to_string(path)
+            .with_context(|| format!("could not read {}", path.display()))?;
+        toml::from_str(&text).with_context(|| format!("invalid TOML in {}", path.display()))
+    }
+
+    /// Overlay `other` on top of `self`: any field `other` sets, wins.
+    fn or(self, other: Self) -> Self {
+        Self {
+            agents: other.agents.or(self.agents),
+            test_cmd: other.test_cmd.or(self.test_cmd),
+            lint_cmd: other.lint_cmd.or(self.lint_cmd),
+            timeout_secs: other.timeout_secs.or(self.timeout_secs),
+            rounds: other.rounds.or(self.rounds),
+            apply: other.apply.or(self.apply),
+        }
+    }
+}
+
+/// The fully-resolved settings a race actually runs with.
+#[derive(Debug)]
+pub struct Resolved {
+    pub agents: String,
+    pub test_cmd: String,
+    pub lint_cmd: Option<String>,
+    pub timeout_secs: u64,
+    pub rounds: u32,
+    pub auto_apply_green: bool,
+}
+
+/// Merge all layers. `flag_*` params are the CLI flags (None = not passed).
+pub fn resolve(
+    repo: &Path,
+    flag_agents: Option<String>,
+    flag_test_cmd: Option<String>,
+    flag_lint_cmd: Option<String>,
+    flag_timeout: Option<u64>,
+    flag_rounds: Option<u32>,
+) -> Resolved {
+    // Missing/broken files are treated as empty layers: a typo in a config
+    // file shouldn't brick the tool, and resolve() prints nothing — the
+    // caller can warn if it wants to.
+    let global = global_config_path()
+        .and_then(|p| FileConfig::load(&p).ok())
+        .unwrap_or_default();
+    let repo_cfg = FileConfig::load(&repo.join(".agon.toml")).unwrap_or_default();
+    let flags = FileConfig {
+        agents: flag_agents,
+        test_cmd: flag_test_cmd,
+        lint_cmd: flag_lint_cmd,
+        timeout_secs: flag_timeout,
+        rounds: flag_rounds,
+        apply: None,
+    };
+    let merged = global.or(repo_cfg).or(flags);
+
+    Resolved {
+        agents: merged.agents.unwrap_or_else(|| DEFAULT_AGENTS.into()),
+        test_cmd: merged.test_cmd.unwrap_or_else(|| DEFAULT_TEST_CMD.into()),
+        lint_cmd: merged.lint_cmd,
+        timeout_secs: merged.timeout_secs.unwrap_or(DEFAULT_TIMEOUT_SECS),
+        rounds: merged.rounds.unwrap_or(DEFAULT_ROUNDS),
+        auto_apply_green: merged.apply.as_deref() == Some("green-only"),
+    }
+}
+
+fn global_config_path() -> Option<PathBuf> {
+    let home = std::env::var("HOME").ok()?;
+    Some(PathBuf::from(home).join(".config/agon/agon.toml"))
+}
+
+/// Sniff the project type and propose test/lint commands for `agon init`.
+///
+/// Marker files, most specific first. Returns (test_cmd, lint_cmd, what).
+pub fn detect(repo: &Path) -> (String, Option<String>, &'static str) {
+    if repo.join("Cargo.toml").exists() {
+        (
+            "cargo test".into(),
+            Some("cargo clippy --all-targets".into()),
+            "Rust (Cargo)",
+        )
+    } else if repo.join("package.json").exists() {
+        // npm test is the convention; lint scripts vary too much to guess.
+        ("npm test --silent".into(), None, "Node (package.json)")
+    } else if repo.join("pyproject.toml").exists()
+        || repo.join("pytest.ini").exists()
+        || repo.join("setup.py").exists()
+    {
+        ("pytest -q".into(), None, "Python (pytest)")
+    } else if repo.join("go.mod").exists() {
+        ("go test ./...".into(), Some("go vet ./...".into()), "Go")
+    } else {
+        // Honest fallback: a check script the user writes. Better than
+        // guessing wrong and judging every race against a broken command.
+        ("sh check.sh".into(), None, "unknown — edit .agon.toml")
+    }
+}
+
+/// `agon init`: write a starter `.agon.toml` into the repo.
+pub fn init_repo(repo: &Path, force: bool) -> Result<PathBuf> {
+    let path = repo.join(".agon.toml");
+    if path.exists() && !force {
+        anyhow::bail!(
+            "{} already exists (use --force to overwrite)",
+            path.display()
+        );
+    }
+    let (test_cmd, lint_cmd, what) = detect(repo);
+    let mut body = format!(
+        "# agon config for this repo (flags override; see `agon race --help`)\n\
+         # detected project type: {what}\n\
+         test_cmd = {test_cmd:?}\n"
+    );
+    if let Some(lint) = &lint_cmd {
+        body.push_str(&format!("lint_cmd = {lint:?}\n"));
+    }
+    body.push_str(&format!(
+        "\n# agents = {DEFAULT_AGENTS:?}\n# rounds = 3\n# apply = \"green-only\"\n"
+    ));
+    std::fs::write(&path, body).with_context(|| format!("could not write {}", path.display()))?;
+    Ok(path)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn flags_beat_repo_file_beats_defaults() {
+        let tmp = tempfile::tempdir().unwrap();
+        std::fs::write(
+            tmp.path().join(".agon.toml"),
+            "test_cmd = \"sh check.sh\"\nrounds = 5\n",
+        )
+        .unwrap();
+
+        // Flag set → flag wins; flag unset → repo file wins; nothing → default.
+        let r = resolve(tmp.path(), None, Some("pytest -q".into()), None, None, None);
+        assert_eq!(r.test_cmd, "pytest -q"); // flag beat the file
+        assert_eq!(r.rounds, 5); // file beat the default
+        assert_eq!(r.agents, DEFAULT_AGENTS); // default
+        assert_eq!(r.timeout_secs, DEFAULT_TIMEOUT_SECS);
+    }
+
+    #[test]
+    fn detect_recognizes_cargo_and_falls_back_honestly() {
+        let tmp = tempfile::tempdir().unwrap();
+        assert!(detect(tmp.path()).2.starts_with("unknown"));
+        std::fs::write(tmp.path().join("Cargo.toml"), "[package]").unwrap();
+        let (test, lint, what) = detect(tmp.path());
+        assert_eq!(test, "cargo test");
+        assert!(lint.unwrap().contains("clippy"));
+        assert!(what.contains("Rust"));
+    }
+
+    #[test]
+    fn init_writes_and_refuses_overwrite() {
+        let tmp = tempfile::tempdir().unwrap();
+        std::fs::write(tmp.path().join("Cargo.toml"), "[package]").unwrap();
+        let path = init_repo(tmp.path(), false).unwrap();
+        assert!(std::fs::read_to_string(&path)
+            .unwrap()
+            .contains("cargo test"));
+        assert!(init_repo(tmp.path(), false).is_err());
+        assert!(init_repo(tmp.path(), true).is_ok());
+    }
+}

@@ -4,6 +4,9 @@
 //! comes back over the events channel. All real logic lives in the library so
 //! a TUI (Phase 6) can replace this file without touching the engine.
 
+mod config;
+mod history;
+
 use std::path::PathBuf;
 use std::time::Duration;
 
@@ -28,6 +31,10 @@ struct Cli {
 #[derive(Subcommand)]
 enum Cmd {
     /// Race agents on a real repo and print ranked verdicts.
+    ///
+    /// Every knob is optional: unset flags fall through to the repo's
+    /// .agon.toml, then ~/.config/agon/agon.toml, then built-in defaults
+    /// (agents = claude + local qwen, test_cmd = cargo test).
     Race {
         /// The task, in plain English (quote it).
         task: String,
@@ -35,20 +42,19 @@ enum Cmd {
         #[arg(long, default_value = ".")]
         repo: PathBuf,
         /// Comma-separated agents: claude | codex | ollama:<model> |
-        /// custom:<name>=<shell command>. Default races your strongest agent
-        /// against the free local one, so every run doubles as leaderboard data.
-        #[arg(
-            long,
-            default_value = "claude,ollama:qwen3.5:9b",
-            value_delimiter = ','
-        )]
-        agents: Vec<String>,
+        /// custom:<name>=<shell command>.
+        #[arg(long)]
+        agents: Option<String>,
         /// Shell command the judge runs in each worktree.
-        #[arg(long, default_value = "cargo test")]
-        test_cmd: String,
+        #[arg(long)]
+        test_cmd: Option<String>,
+        /// Optional lint command (e.g. "cargo clippy"); warning count becomes
+        /// a judging tier (cleaner code ranks higher).
+        #[arg(long)]
+        lint_cmd: Option<String>,
         /// Per-agent time budget in seconds.
-        #[arg(long, default_value_t = 300)]
-        timeout_secs: u64,
+        #[arg(long)]
+        timeout_secs: Option<u64>,
         /// Where to save the winning patch.
         #[arg(long)]
         save_patch: Option<PathBuf>,
@@ -60,9 +66,24 @@ enum Cmd {
         /// the best diff so far + the failing test output and must beat it.
         /// Stops early on green or after 2 rounds without progress. 1 = a
         /// plain single race.
-        #[arg(long, default_value_t = 1)]
-        rounds: u32,
+        #[arg(long)]
+        rounds: Option<u32>,
+        /// Print the final result as JSON on stdout (progress goes to stderr).
+        /// This is how scripts and the /agon Claude Code skill consume agon.
+        #[arg(long)]
+        json: bool,
     },
+    /// Detect this repo's test/lint commands and write a starter .agon.toml.
+    Init {
+        #[arg(long, default_value = ".")]
+        repo: PathBuf,
+        /// Overwrite an existing .agon.toml.
+        #[arg(long)]
+        force: bool,
+    },
+    /// Skill ratings across every race you've run — who actually wins on
+    /// YOUR code. (Elo v1; OpenSkill port is Ahmad's Phase-5 exercise.)
+    Leaderboard,
     /// Zero-setup proof the whole machine works: builds a throwaway repo with
     /// a failing check and races three scripted agents on it.
     DemoRace,
@@ -79,36 +100,100 @@ async fn main() -> Result<()> {
             repo,
             agents,
             test_cmd,
+            lint_cmd,
             timeout_secs,
             save_patch,
             apply,
             rounds,
+            json,
         } => {
-            let agents = agents
-                .iter()
-                .map(|s| AgentSpec::parse(s))
-                .collect::<Result<Vec<_>>>()?;
             let repo = repo.canonicalize().context("repo path does not exist")?;
+            // Layered settings: flags > .agon.toml > global config > defaults.
+            let r = config::resolve(&repo, agents, test_cmd, lint_cmd, timeout_secs, rounds);
+            let agents = r
+                .agents
+                .split(',')
+                .map(|s| AgentSpec::parse(s.trim()))
+                .collect::<Result<Vec<_>>>()?;
             let cfg = RaceConfig {
-                task,
+                task: task.clone(),
                 agents,
-                test_cmd,
-                lint_cmd: None,
+                test_cmd: r.test_cmd,
+                lint_cmd: r.lint_cmd,
                 baseline: true,
-                agent_timeout: Duration::from_secs(timeout_secs),
-                test_timeout: Duration::from_secs(timeout_secs),
+                agent_timeout: Duration::from_secs(r.timeout_secs),
+                test_timeout: Duration::from_secs(r.timeout_secs),
             };
             // Single round and multi-round return different outcome types, but
             // both stream the same events and end in one RaceOutcome to report:
             // the best round's. (For rounds=1, that IS the only round.)
-            let best_outcome = if rounds <= 1 {
-                race_with_live_output(&repo, cfg).await?
+            let (best_outcome, rounds_run, stop_reason) = if r.rounds <= 1 {
+                (race_with_live_output(&repo, cfg, json).await?, 1, None)
             } else {
-                evolve_with_live_output(&repo, cfg, rounds).await?
+                let (o, n, why) = evolve_with_live_output(&repo, cfg, r.rounds, json).await?;
+                (o, n, Some(why))
             };
-            let patch_file = report(&best_outcome, save_patch.as_deref())?;
-            if apply {
-                apply_winner(&best_outcome, patch_file.as_deref(), &repo)?;
+
+            // Bookkeeping never fails a race: history + ratings are best-effort.
+            if let Err(err) = history::append(&repo, &task, rounds_run, &best_outcome) {
+                eprintln!("(history not recorded: {err:#})");
+            }
+            if let Err(err) = record_ratings(&best_outcome) {
+                eprintln!("(ratings not updated: {err:#})");
+            }
+
+            if json {
+                #[derive(serde::Serialize)]
+                struct JsonReport<'a> {
+                    task: &'a str,
+                    rounds_run: usize,
+                    stop_reason: &'a Option<agon_core::evolve::StopReason>,
+                    outcome: &'a RaceOutcome,
+                }
+                println!(
+                    "{}",
+                    serde_json::to_string_pretty(&JsonReport {
+                        task: &task,
+                        rounds_run,
+                        stop_reason: &stop_reason,
+                        outcome: &best_outcome,
+                    })?
+                );
+            } else {
+                let patch_file = report(&best_outcome, save_patch.as_deref())?;
+                if apply || r.auto_apply_green {
+                    apply_winner(&best_outcome, patch_file.as_deref(), &repo)?;
+                }
+            }
+        }
+        Cmd::Init { repo, force } => {
+            let repo = repo.canonicalize().context("repo path does not exist")?;
+            let path = config::init_repo(&repo, force)?;
+            let (test_cmd, _, what) = config::detect(&repo);
+            println!(
+                "detected: {what}\nwrote {} (test_cmd = {test_cmd:?})",
+                path.display()
+            );
+        }
+        Cmd::Leaderboard => {
+            let store = agon_core::ratings::Store::load(&ratings_path()?)?;
+            if store.agents.is_empty() {
+                println!("no rated races yet — run `agon race` a few times first");
+            } else {
+                println!(
+                    "{:<4}{:<28}{:>8}  {:>6}  {:>5}",
+                    "#", "agent", "rating", "races", "wins"
+                );
+                for (i, (name, r)) in store.leaderboard().iter().enumerate() {
+                    println!(
+                        "{:<4}{:<28}{:>8.0}  {:>6}  {:>5}",
+                        i + 1,
+                        name,
+                        r.rating,
+                        r.races,
+                        r.wins
+                    );
+                }
             }
         }
         Cmd::DemoRace => demo_race().await?,
@@ -122,12 +207,18 @@ async fn main() -> Result<()> {
 /// The engine sends `RaceEvent`s into a channel; we consume them here. Note
 /// the shape: the race runs as its own spawned task while THIS task sits on
 /// the receiver — two halves of the engine↔UI seam.
-async fn race_with_live_output(repo: &std::path::Path, cfg: RaceConfig) -> Result<RaceOutcome> {
-    println!(
-        "racing {} agent(s) · task: {:?}\n",
-        cfg.agents.len(),
-        cfg.task
-    );
+async fn race_with_live_output(
+    repo: &std::path::Path,
+    cfg: RaceConfig,
+    quiet: bool,
+) -> Result<RaceOutcome> {
+    if !quiet {
+        println!(
+            "racing {} agent(s) · task: {:?}\n",
+            cfg.agents.len(),
+            cfg.task
+        );
+    }
     let (tx, mut rx) = mpsc::channel::<RaceEvent>(64);
     let repo = repo.to_path_buf();
     let race_task = tokio::spawn(async move { race::run_race(&repo, cfg, tx).await });
@@ -136,7 +227,7 @@ async fn race_with_live_output(repo: &std::path::Path, cfg: RaceConfig) -> Resul
     // sender clone at that point and `recv()` then returns None. No flags,
     // no "done" message — channel closure IS the completion signal.
     while let Some(event) = rx.recv().await {
-        print_event(event);
+        print_event(event, quiet);
     }
 
     race_task.await.context("race task panicked")?
@@ -149,14 +240,17 @@ async fn evolve_with_live_output(
     repo: &std::path::Path,
     race: RaceConfig,
     max_rounds: u32,
-) -> Result<RaceOutcome> {
+    quiet: bool,
+) -> Result<(RaceOutcome, usize, agon_core::evolve::StopReason)> {
     use agon_core::evolve::{self, EvolveConfig};
 
-    println!(
-        "evolving over up to {max_rounds} round(s) · {} agent(s) · task: {:?}\n",
-        race.agents.len(),
-        race.task
-    );
+    if !quiet {
+        println!(
+            "evolving over up to {max_rounds} round(s) · {} agent(s) · task: {:?}\n",
+            race.agents.len(),
+            race.task
+        );
+    }
     let cfg = EvolveConfig {
         race,
         max_rounds,
@@ -167,31 +261,63 @@ async fn evolve_with_live_output(
     let evolve_task = tokio::spawn(async move { evolve::run_generations(&repo, cfg, tx).await });
 
     while let Some(event) = rx.recv().await {
-        print_event(event);
+        print_event(event, quiet);
     }
 
     let mut outcome = evolve_task.await.context("evolve task panicked")??;
-    println!(
-        "\nloop stopped: {:?} · {} round(s) · best came from round {}",
-        outcome.reason,
-        outcome.rounds.len(),
-        outcome.best_round + 1
-    );
+    if !quiet {
+        println!(
+            "\nloop stopped: {:?} · {} round(s) · best came from round {}",
+            outcome.reason,
+            outcome.rounds.len(),
+            outcome.best_round + 1
+        );
+    }
+    let rounds_run = outcome.rounds.len();
+    let reason = outcome.reason.clone();
     // Move the best round's outcome out (swap_remove is O(1) and we're done
     // with the rest — a small ownership trick worth reading).
-    Ok(outcome.rounds.swap_remove(outcome.best_round))
+    Ok((
+        outcome.rounds.swap_remove(outcome.best_round),
+        rounds_run,
+        reason,
+    ))
+}
+
+/// Feed this race's podium into the persistent Elo store (~/.agon/ratings.json).
+fn record_ratings(outcome: &RaceOutcome) -> Result<()> {
+    // A one-agent race isn't a competition — nothing to rate.
+    if outcome.verdicts.len() < 2 {
+        return Ok(());
+    }
+    let path = ratings_path()?;
+    let mut store = agon_core::ratings::Store::load(&path)?;
+    let ranked: Vec<&str> = outcome.verdicts.iter().map(|v| v.agent.as_str()).collect();
+    store.update_from_ranking(&ranked);
+    store.save(&path)
+}
+
+fn ratings_path() -> Result<PathBuf> {
+    let home = std::env::var("HOME").context("HOME is not set")?;
+    Ok(PathBuf::from(home).join(".agon/ratings.json"))
 }
 
 /// One progress line per engine event — the plain-text face of the seam the
-/// TUI also consumes.
-fn print_event(event: RaceEvent) {
-    match event {
-        RaceEvent::BaselineChecked { summary } => println!("⚑ {summary}"),
-        RaceEvent::Started { agent } => println!("▶ {agent}: started"),
-        RaceEvent::AgentFinished { agent, summary } => println!("■ {agent}: {summary}"),
-        RaceEvent::Judged { agent, summary } => println!("⚖ {agent}: {summary}"),
-        RaceEvent::RoundStarted { round, of } => println!("\n── ROUND {round}/{of} ──"),
-        RaceEvent::RoundEnded { round, best } => println!("── round {round} best: {best} ──"),
+/// TUI also consumes. In quiet (--json) mode progress goes to stderr, keeping
+/// stdout pure JSON for whatever script is consuming it.
+fn print_event(event: RaceEvent, quiet: bool) {
+    let line = match event {
+        RaceEvent::BaselineChecked { summary } => format!("⚑ {summary}"),
+        RaceEvent::Started { agent } => format!("▶ {agent}: started"),
+        RaceEvent::AgentFinished { agent, summary } => format!("■ {agent}: {summary}"),
+        RaceEvent::Judged { agent, summary } => format!("⚖ {agent}: {summary}"),
+        RaceEvent::RoundStarted { round, of } => format!("\n── ROUND {round}/{of} ──"),
+        RaceEvent::RoundEnded { round, best } => format!("── round {round} best: {best} ──"),
+    };
+    if quiet {
+        eprintln!("{line}");
+    } else {
+        println!("{line}");
     }
 }
 
@@ -333,7 +459,7 @@ async fn demo_race() -> Result<()> {
         agent_timeout: Duration::from_secs(30),
         test_timeout: Duration::from_secs(30),
     };
-    let outcome = race_with_live_output(&repo, cfg).await?;
+    let outcome = race_with_live_output(&repo, cfg, false).await?;
     report(&outcome, None)?;
     println!("\n(that patch came from a real git worktree that has already cleaned itself up)");
     Ok(())
