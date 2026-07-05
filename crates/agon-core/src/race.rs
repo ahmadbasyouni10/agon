@@ -260,7 +260,8 @@ async fn run_one(
     }
 }
 
-/// The fallible inner journey: worktree → attempt → judge → verdict.
+/// The fallible inner journey for a normal race entrant: apply the contender's
+/// persona to the shared task, then run + judge it.
 async fn run_one_inner(
     repo: &Path,
     base: &str,
@@ -270,14 +271,32 @@ async fn run_one_inner(
     branch: &str,
     events: &mpsc::Sender<RaceEvent>,
 ) -> Result<Verdict> {
+    let task = contender.task(&cfg.task);
+    attempt_and_judge(repo, base, contender, &task, cfg, wt_path, branch, events).await
+}
+
+/// Run ONE contender against an explicit `task` in its own worktree, then judge
+/// it. Shared by the race (persona task) and synthesis (fusion prompt) — the
+/// single place worktree → agent → test/lint/diff → verdict lives.
+// Each parameter is a distinct, non-groupable input; a wrapper struct for two
+// call sites would obscure more than it clarifies.
+#[allow(clippy::too_many_arguments)]
+pub(crate) async fn attempt_and_judge(
+    repo: &Path,
+    base: &str,
+    contender: &Contender,
+    task: &str,
+    cfg: &RaceConfig,
+    wt_path: &Path,
+    branch: &str,
+    events: &mpsc::Sender<RaceEvent>,
+) -> Result<Verdict> {
     // Sweep a leftover from a crashed run with the same pid/index, then create.
     worktree::cleanup(repo, wt_path, branch);
     let guard = WorktreeGuard::create(repo, wt_path, branch, base).await?;
 
-    // The task = this contender's persona strategy (if any) + the shared task +
-    // the style contract. Persona differences are the ONLY difference between
-    // two entrants of the same model.
-    let task = agent::styled_task(&contender.task(&cfg.task));
+    // Every entrant also receives the shared style contract.
+    let task = agent::styled_task(task);
     let attempt = agent::run(&contender.spec, &task, guard.path(), cfg.agent_timeout).await;
     events
         .send(RaceEvent::AgentFinished {
@@ -350,7 +369,7 @@ async fn run_one_inner(
 
 /// Worktrees live under `~/.agon/runs`, OUTSIDE the target repo, so they never
 /// pollute the user's project or its git status.
-fn runs_dir() -> Result<PathBuf> {
+pub(crate) fn runs_dir() -> Result<PathBuf> {
     let home = std::env::var("HOME").context("HOME is not set")?;
     Ok(PathBuf::from(home).join(".agon/runs"))
 }

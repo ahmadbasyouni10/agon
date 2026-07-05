@@ -75,6 +75,10 @@ enum Cmd {
         /// This is how scripts and the /agon Claude Code skill consume agon.
         #[arg(long)]
         json: bool,
+        /// After the race, have a synthesizer agent merge the best ideas from
+        /// every attempt into one patch — kept only if it beats the winner.
+        #[arg(long)]
+        synthesize: bool,
         /// Full-screen cockpit: watch the race live, then scroll contenders,
         /// read their diffs, and apply whichever one YOU pick. Apply/save are
         /// interactive here, so they can't be combined with --apply/--save-patch.
@@ -160,6 +164,7 @@ async fn main() -> Result<()> {
             apply,
             rounds,
             json,
+            synthesize,
             tui,
         } => {
             let repo = repo.canonicalize().context("repo path does not exist")?;
@@ -219,6 +224,7 @@ async fn main() -> Result<()> {
                     apply,
                     auto_apply_green: r.auto_apply_green,
                     save_patch,
+                    synthesize,
                 },
             )
             .await?;
@@ -295,18 +301,61 @@ struct HeadlessOpts {
     apply: bool,
     auto_apply_green: bool,
     save_patch: Option<PathBuf>,
+    synthesize: bool,
 }
 
-/// Run a configured race/evolve headlessly, then record, save, apply, and
-/// report it. The single source of truth for what a non-TUI run does.
+/// Pick the agent that does the synthesis: prefer claude (strongest merger),
+/// else the first contender. The synthesizer drops any persona.
+fn pick_synthesizer(agents: &[Contender]) -> Option<Contender> {
+    let spec = agents
+        .iter()
+        .find(|c| matches!(c.spec, AgentSpec::Claude))
+        .or_else(|| agents.first())?
+        .spec
+        .clone();
+    Some(Contender::plain(spec))
+}
+
+/// Run a configured race/evolve headlessly, then optionally synthesize, then
+/// record, save, apply, and report. The single source of truth for a non-TUI run.
 async fn run_headless(repo: &std::path::Path, cfg: RaceConfig, opts: HeadlessOpts) -> Result<()> {
+    // Synthesis needs the config + a synthesizer after the race consumes cfg,
+    // so capture them upfront when requested.
+    let synth_ctx = if opts.synthesize {
+        pick_synthesizer(&cfg.agents).map(|s| (cfg.clone(), s))
+    } else {
+        None
+    };
+
     // One round vs many: same event stream, both collapse to the best outcome.
-    let (best_outcome, rounds_run, stop_reason) = if opts.rounds <= 1 {
+    let (mut best_outcome, rounds_run, stop_reason) = if opts.rounds <= 1 {
         (race_with_live_output(repo, cfg, opts.json).await?, 1, None)
     } else {
         let (o, n, why) = evolve_with_live_output(repo, cfg, opts.rounds, opts.json).await?;
         (o, n, Some(why))
     };
+
+    // Idea-fusion: merge the attempts, keep the result only if it beats the winner.
+    if let Some((scfg, synthesizer)) = synth_ctx {
+        if !opts.json {
+            eprintln!("\n🧪 synthesizing the best ideas into one patch…");
+        }
+        match agon_core::synthesis::run_synthesis(repo, &scfg, &best_outcome, &synthesizer).await {
+            Ok(Some(merged)) => {
+                if !opts.json {
+                    eprintln!("   synthesis WON: {}", merged.explanation);
+                }
+                // It beat the winner, so it belongs at the front (best-first).
+                best_outcome.verdicts.insert(0, merged);
+            }
+            Ok(None) => {
+                if !opts.json {
+                    eprintln!("   synthesis didn't beat the winner — keeping the race result");
+                }
+            }
+            Err(err) => eprintln!("   synthesis failed: {err:#}"),
+        }
+    }
 
     // Bookkeeping is best-effort — it never fails a race.
     if let Err(err) = history::append(repo, &opts.task, rounds_run, &best_outcome) {
@@ -360,7 +409,10 @@ async fn run_headless(repo: &std::path::Path, cfg: RaceConfig, opts: HeadlessOpt
     }
 
     // Nudge toward the loop when a single round left everything red.
-    let winner_green = best_outcome.winner().map(|w| w.score.green).unwrap_or(false);
+    let winner_green = best_outcome
+        .winner()
+        .map(|w| w.score.green)
+        .unwrap_or(false);
     if !opts.json && opts.rounds <= 1 && !winner_green {
         eprintln!(
             "\nno agent passed the tests — rerun with --rounds 3 to let them iterate \
@@ -548,6 +600,7 @@ async fn fix_command(
             apply,
             auto_apply_green: r.auto_apply_green,
             save_patch: None,
+            synthesize: false,
         },
     )
     .await

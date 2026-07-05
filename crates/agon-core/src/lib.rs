@@ -7,6 +7,7 @@ pub mod judge;
 pub mod patch;
 pub mod race;
 pub mod ratings;
+pub mod synthesis;
 pub mod worktree;
 
 use anyhow::{Context, Result};
