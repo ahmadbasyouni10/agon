@@ -103,6 +103,12 @@ impl RaceOutcome {
     }
 }
 
+/// Monotonic per-process race counter. Worktree paths/branches are keyed by
+/// pid AND this sequence number: pid alone collides when two races run in the
+/// SAME process (parallel `cargo test` found this the hard way — two tests
+/// both claimed `<pid>-agent-0` and corrupted each other's worktrees).
+static RUN_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
 /// Race every configured agent on the same task and return ranked verdicts.
 ///
 /// `events` is a channel *sender*; pass the receiving half to whatever is
@@ -122,13 +128,20 @@ pub async fn run_race(
     let runs_root = runs_dir()?;
     std::fs::create_dir_all(&runs_root).context("could not create ~/.agon/runs")?;
 
+    // Unique id for THIS race: pid + sequence (see RUN_SEQ above).
+    let run_id = format!(
+        "{}-{}",
+        std::process::id(),
+        RUN_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+    );
+
     // Baseline: run the tests once on the untouched base, in its own throwaway
     // worktree (the user's checkout may be dirty — the base commit is the
     // truth). Now a verdict can distinguish "fixed the broken test" from
     // "everything already passed and this agent changed nothing important".
     let baseline = if cfg.baseline {
-        let path = runs_root.join(format!("{}-baseline", std::process::id()));
-        let branch = format!("agon/run-{}/baseline", std::process::id());
+        let path = runs_root.join(format!("{run_id}-baseline"));
+        let branch = format!("agon/run-{run_id}/baseline");
         worktree::cleanup(repo, &path, &branch);
         let guard = WorktreeGuard::create(repo, &path, &branch, &base).await?;
         let report = judge::run_tests(&cfg.test_cmd, guard.path(), cfg.test_timeout).await?;
@@ -165,9 +178,8 @@ pub async fn run_race(
         let spec = spec.clone();
         let cfg = cfg.clone();
         let events = events.clone();
-        // pid in the path lets two Agon processes coexist without colliding.
-        let wt_path = runs_root.join(format!("{}-agent-{i}", std::process::id()));
-        let branch = format!("agon/run-{}/agent-{i}", std::process::id());
+        let wt_path = runs_root.join(format!("{run_id}-agent-{i}"));
+        let branch = format!("agon/run-{run_id}/agent-{i}");
 
         set.spawn(async move {
             events

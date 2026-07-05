@@ -187,6 +187,21 @@ pub fn cmp_scores(a: &Score, b: &Score) -> Ordering {
         .then(a.duration_ms.cmp(&b.duration_ms)) // faster first
 }
 
+/// Like `cmp_scores` but IGNORING wall-clock time — the comparison for "did
+/// this round actually make progress?". Duration is a fine tie-breaker for
+/// ranking a podium, but treating a few-milliseconds-faster rerun of the same
+/// wrong answer as "improvement" would let timing jitter defeat plateau
+/// detection (the evolve loop's stop guard — found by exactly that bug).
+pub fn cmp_quality(a: &Score, b: &Score) -> Ordering {
+    b.attempted
+        .cmp(&a.attempted)
+        .then(b.green.cmp(&a.green))
+        .then(a.failed.cmp(&b.failed))
+        .then(b.passed.cmp(&a.passed))
+        .then(a.lint_warnings.cmp(&b.lint_warnings))
+        .then(a.diff_lines.cmp(&b.diff_lines))
+}
+
 /// One line a human can read to know why this contender ranked where it did.
 pub fn explain(score: &Score) -> String {
     if !score.attempted {

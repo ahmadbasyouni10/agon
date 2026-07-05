@@ -1,5 +1,7 @@
 pub mod agent;
+pub mod evolve;
 pub mod exercises;
+pub mod feedback;
 pub mod judge;
 pub mod patch;
 pub mod race;

@@ -56,6 +56,12 @@ enum Cmd {
         /// tests are GREEN. A red winner is never auto-applied.
         #[arg(long)]
         apply: bool,
+        /// Evolutionary rounds: after a red round, the next generation gets
+        /// the best diff so far + the failing test output and must beat it.
+        /// Stops early on green or after 2 rounds without progress. 1 = a
+        /// plain single race.
+        #[arg(long, default_value_t = 1)]
+        rounds: u32,
     },
     /// Zero-setup proof the whole machine works: builds a throwaway repo with
     /// a failing check and races three scripted agents on it.
@@ -76,6 +82,7 @@ async fn main() -> Result<()> {
             timeout_secs,
             save_patch,
             apply,
+            rounds,
         } => {
             let agents = agents
                 .iter()
@@ -91,10 +98,17 @@ async fn main() -> Result<()> {
                 agent_timeout: Duration::from_secs(timeout_secs),
                 test_timeout: Duration::from_secs(timeout_secs),
             };
-            let outcome = race_with_live_output(&repo, cfg).await?;
-            let patch_file = report(&outcome, save_patch.as_deref())?;
+            // Single round and multi-round return different outcome types, but
+            // both stream the same events and end in one RaceOutcome to report:
+            // the best round's. (For rounds=1, that IS the only round.)
+            let best_outcome = if rounds <= 1 {
+                race_with_live_output(&repo, cfg).await?
+            } else {
+                evolve_with_live_output(&repo, cfg, rounds).await?
+            };
+            let patch_file = report(&best_outcome, save_patch.as_deref())?;
             if apply {
-                apply_winner(&outcome, patch_file.as_deref(), &repo)?;
+                apply_winner(&best_outcome, patch_file.as_deref(), &repo)?;
             }
         }
         Cmd::DemoRace => demo_race().await?,
@@ -122,21 +136,63 @@ async fn race_with_live_output(repo: &std::path::Path, cfg: RaceConfig) -> Resul
     // sender clone at that point and `recv()` then returns None. No flags,
     // no "done" message — channel closure IS the completion signal.
     while let Some(event) = rx.recv().await {
-        match event {
-            RaceEvent::BaselineChecked { summary } => println!("⚑ {summary}"),
-            RaceEvent::Started { agent } => println!("▶ {agent}: started"),
-            RaceEvent::AgentFinished { agent, summary } => println!("■ {agent}: {summary}"),
-            RaceEvent::Judged { agent, summary } => println!("⚖ {agent}: {summary}"),
-            RaceEvent::RoundStarted { round, of } => {
-                println!("\n── ROUND {round}/{of} ──")
-            }
-            RaceEvent::RoundEnded { round, best } => {
-                println!("── round {round} best: {best} ──")
-            }
-        }
+        print_event(event);
     }
 
     race_task.await.context("race task panicked")?
+}
+
+/// Multi-round variant: same live event printing, then hand back the BEST
+/// round's outcome (which may not be the last — evolution can regress, and
+/// we never forget a better ancestor).
+async fn evolve_with_live_output(
+    repo: &std::path::Path,
+    race: RaceConfig,
+    max_rounds: u32,
+) -> Result<RaceOutcome> {
+    use agon_core::evolve::{self, EvolveConfig};
+
+    println!(
+        "evolving over up to {max_rounds} round(s) · {} agent(s) · task: {:?}\n",
+        race.agents.len(),
+        race.task
+    );
+    let cfg = EvolveConfig {
+        race,
+        max_rounds,
+        stop_on_plateau: true,
+    };
+    let (tx, mut rx) = mpsc::channel::<RaceEvent>(256);
+    let repo = repo.to_path_buf();
+    let evolve_task = tokio::spawn(async move { evolve::run_generations(&repo, cfg, tx).await });
+
+    while let Some(event) = rx.recv().await {
+        print_event(event);
+    }
+
+    let mut outcome = evolve_task.await.context("evolve task panicked")??;
+    println!(
+        "\nloop stopped: {:?} · {} round(s) · best came from round {}",
+        outcome.reason,
+        outcome.rounds.len(),
+        outcome.best_round + 1
+    );
+    // Move the best round's outcome out (swap_remove is O(1) and we're done
+    // with the rest — a small ownership trick worth reading).
+    Ok(outcome.rounds.swap_remove(outcome.best_round))
+}
+
+/// One progress line per engine event — the plain-text face of the seam the
+/// TUI also consumes.
+fn print_event(event: RaceEvent) {
+    match event {
+        RaceEvent::BaselineChecked { summary } => println!("⚑ {summary}"),
+        RaceEvent::Started { agent } => println!("▶ {agent}: started"),
+        RaceEvent::AgentFinished { agent, summary } => println!("■ {agent}: {summary}"),
+        RaceEvent::Judged { agent, summary } => println!("⚖ {agent}: {summary}"),
+        RaceEvent::RoundStarted { round, of } => println!("\n── ROUND {round}/{of} ──"),
+        RaceEvent::RoundEnded { round, best } => println!("── round {round} best: {best} ──"),
+    }
 }
 
 /// Print the podium and save the winning patch. Returns the path the patch
