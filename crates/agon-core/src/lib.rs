@@ -14,6 +14,12 @@ use serde::{Deserialize, Serialize};
 
 const OLLAMA_CHAT_URL: &str = "http://localhost:11434/api/chat";
 
+/// Is there a live HTTP server at `url` (used by `agon doctor` to detect a
+/// running Ollama)? Any successful response counts; a connection error = down.
+pub async fn ollama_is_up(url: &str) -> bool {
+    reqwest::Client::new().get(url).send().await.is_ok()
+}
+
 #[derive(Serialize)]
 struct ChatRequest<'a> {
     model: &'a str,

@@ -484,7 +484,10 @@ mod tests {
         let outcome = run_race(&repo, cfg, tx).await?;
         let winner = outcome.winner().unwrap();
         assert!(winner.score.green, "the fix should pass");
-        assert!(winner.patch.contains("hello agon"), "real fix is in the patch");
+        assert!(
+            winner.patch.contains("hello agon"),
+            "real fix is in the patch"
+        );
         assert!(
             !winner.patch.contains("coverage.db"),
             "test artifact leaked into the patch: {}",
@@ -530,7 +533,10 @@ mod tests {
         let (tx, _rx) = mpsc::channel(64);
         let outcome = run_race(&repo, cfg, tx).await?;
         assert_eq!(outcome.verdicts.len(), 2, "both lanes produce a verdict");
-        assert!(outcome.winner().unwrap().score.green, "the good lane still wins");
+        assert!(
+            outcome.winner().unwrap().score.green,
+            "the good lane still wins"
+        );
         Ok(())
     }
 }

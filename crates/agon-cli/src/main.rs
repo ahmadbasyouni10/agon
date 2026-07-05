@@ -127,6 +127,14 @@ enum Cmd {
         #[arg(long)]
         reset: bool,
     },
+    /// Sweep leftover worktrees and old saved patches (e.g. after a crash).
+    Clean {
+        /// Repo whose stale git worktree entries to prune (default: current).
+        #[arg(long, default_value = ".")]
+        repo: PathBuf,
+    },
+    /// Preflight check: is git/ollama/claude/codex available and this repo raceable?
+    Doctor,
     /// Zero-setup proof the whole machine works: builds a throwaway repo with
     /// a failing check and races three scripted agents on it.
     DemoRace,
@@ -273,6 +281,8 @@ async fn main() -> Result<()> {
                 }
             }
         }
+        Cmd::Clean { repo } => clean_command(&repo).await?,
+        Cmd::Doctor => doctor_command().await?,
         Cmd::DemoRace => demo_race().await?,
         Cmd::DemoWorktrees => demo_worktrees().await?,
     }
@@ -362,6 +372,113 @@ async fn run_headless(repo: &std::path::Path, cfg: RaceConfig, opts: HeadlessOpt
         );
     }
     Ok(())
+}
+
+/// `agon clean` — sweep leftover run worktrees + old saved patches. Recovers
+/// disk and git bookkeeping after a crash the signal handler couldn't catch
+/// (e.g. SIGKILL / power loss).
+async fn clean_command(repo: &std::path::Path) -> Result<()> {
+    let home = std::env::var("HOME").context("HOME is not set")?;
+    let agon_dir = PathBuf::from(&home).join(".agon");
+
+    // Remove leftover worktree checkouts under ~/.agon/runs. They belong to
+    // various repos, but deleting the directory is safe — each owning repo's
+    // next `git worktree prune` reconciles its own metadata.
+    let mut removed_dirs = 0u64;
+    let runs = agon_dir.join("runs");
+    if let Ok(entries) = std::fs::read_dir(&runs) {
+        for entry in entries.flatten() {
+            if std::fs::remove_dir_all(entry.path()).is_ok() {
+                removed_dirs += 1;
+            }
+        }
+    }
+
+    // Remove saved winner patches (they're recoverable — just rerun a race).
+    let mut removed_patches = 0u64;
+    if let Ok(entries) = std::fs::read_dir(agon_dir.join("patches")) {
+        for entry in entries.flatten() {
+            if std::fs::remove_file(entry.path()).is_ok() {
+                removed_patches += 1;
+            }
+        }
+    }
+
+    // Reconcile the current repo's git worktree metadata if it's a repo.
+    if worktree::prune(repo).await.is_ok() {
+        // (best-effort; a non-repo just no-ops)
+    }
+
+    println!(
+        "cleaned {removed_dirs} leftover worktree dir(s) and {removed_patches} saved patch(es); \
+         pruned git worktree metadata"
+    );
+    Ok(())
+}
+
+/// `agon doctor` — a preflight so failures surface as one clear checklist
+/// instead of confusing per-race errors mid-run.
+async fn doctor_command() -> Result<()> {
+    use std::process::Command as SyncCommand;
+
+    fn check(label: &str, ok: bool, hint: &str) {
+        let mark = if ok { "✓" } else { "✗" };
+        if ok {
+            println!("  {mark} {label}");
+        } else {
+            println!("  {mark} {label} — {hint}");
+        }
+    }
+    fn has_bin(bin: &str) -> bool {
+        SyncCommand::new(bin)
+            .arg("--version")
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .status()
+            .map(|s| s.success())
+            .unwrap_or(false)
+    }
+
+    println!("agon doctor:");
+    check("git installed", has_bin("git"), "install git");
+    check(
+        "claude CLI installed",
+        has_bin("claude"),
+        "optional; needed for the `claude` agent (npm i -g @anthropic-ai/claude-code)",
+    );
+    check(
+        "codex CLI installed",
+        has_bin("codex"),
+        "optional; needed for the `codex` agent",
+    );
+    // Ollama: probe the local API rather than the binary (it must be running).
+    let ollama_up = reqwest_get_ok("http://localhost:11434/api/tags").await;
+    check(
+        "ollama running",
+        ollama_up,
+        "optional; run `ollama serve` for local agents (ollama:<model>)",
+    );
+    // Current dir raceable?
+    let here = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
+    let is_repo = SyncCommand::new("git")
+        .current_dir(&here)
+        .args(["rev-parse", "--is-inside-work-tree"])
+        .output()
+        .map(|o| o.status.success())
+        .unwrap_or(false);
+    check(
+        "current directory is a git repo",
+        is_repo,
+        "cd into a git repo (agon races against git history)",
+    );
+    Ok(())
+}
+
+/// Tiny helper: is an HTTP GET to `url` successful? Used to detect a running
+/// Ollama without adding a dependency beyond the reqwest agon-core already uses.
+async fn reqwest_get_ok(url: &str) -> bool {
+    // agon-core depends on reqwest; the CLI reaches it transitively via the lib.
+    agon_core::ollama_is_up(url).await
 }
 
 /// `agon fix` — the zero-config daily driver. Detects the failing test command,
