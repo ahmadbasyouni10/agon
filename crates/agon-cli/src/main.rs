@@ -6,6 +6,7 @@
 
 mod config;
 mod history;
+mod tui;
 
 use std::path::PathBuf;
 use std::time::Duration;
@@ -72,6 +73,10 @@ enum Cmd {
         /// This is how scripts and the /agon Claude Code skill consume agon.
         #[arg(long)]
         json: bool,
+        /// Full-screen cockpit: watch the race live, then scroll contenders,
+        /// read their diffs, and apply whichever one YOU pick.
+        #[arg(long, conflicts_with = "json")]
+        tui: bool,
     },
     /// Detect this repo's test/lint commands and write a starter .agon.toml.
     Init {
@@ -106,6 +111,7 @@ async fn main() -> Result<()> {
             apply,
             rounds,
             json,
+            tui,
         } => {
             let repo = repo.canonicalize().context("repo path does not exist")?;
             // Layered settings: flags > .agon.toml > global config > defaults.
@@ -124,6 +130,24 @@ async fn main() -> Result<()> {
                 agent_timeout: Duration::from_secs(r.timeout_secs),
                 test_timeout: Duration::from_secs(r.timeout_secs),
             };
+
+            // The cockpit path: full-screen live view + interactive review.
+            // History/ratings still get recorded from whatever it returns.
+            if tui {
+                if let Some(res) = tui::run(&repo, cfg, r.rounds).await? {
+                    if let Err(err) = history::append(&repo, &task, res.rounds_run, &res.outcome) {
+                        eprintln!("(history not recorded: {err:#})");
+                    }
+                    if let Err(err) = record_ratings(&res.outcome) {
+                        eprintln!("(ratings not updated: {err:#})");
+                    }
+                    if let Some(agent) = res.applied_agent {
+                        println!("applied {agent}'s patch to {}", repo.display());
+                    }
+                }
+                return Ok(());
+            }
+
             // Single round and multi-round return different outcome types, but
             // both stream the same events and end in one RaceOutcome to report:
             // the best round's. (For rounds=1, that IS the only round.)
