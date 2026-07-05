@@ -180,11 +180,26 @@ pub fn cmp_scores(a: &Score, b: &Score) -> Ordering {
     b.attempted
         .cmp(&a.attempted) // true first
         .then(b.green.cmp(&a.green)) // green first
+        .then(red_idle_penalty(a).cmp(&red_idle_penalty(b))) // see below
         .then(a.failed.cmp(&b.failed)) // fewer failures first
         .then(b.passed.cmp(&a.passed)) // more passes first
         .then(a.lint_warnings.cmp(&b.lint_warnings)) // cleaner first
         .then(a.diff_lines.cmp(&b.diff_lines)) // smaller diff first
         .then(a.duration_ms.cmp(&b.duration_ms)) // faster first
+}
+
+/// RED and changed nothing = ranks below RED with real work.
+///
+/// Without this tier, "do nothing" is unbeatable among red attempts whenever
+/// test counts are unparseable (exit-code-only runners): everything ties and
+/// the empty diff wins the smaller-diff tier. End-to-end testing caught the
+/// consequence — the evolve loop fed a do-nothing "best" into round 2's
+/// rematch prompt and starved the field of the real failure evidence. An
+/// idle red attempt is barely better than not attempting; it must never
+/// outrank progress. (Green with an empty diff stays legit — the base may
+/// already pass.)
+fn red_idle_penalty(s: &Score) -> u8 {
+    u8::from(!s.green && s.diff_lines == 0)
 }
 
 /// Like `cmp_scores` but IGNORING wall-clock time — the comparison for "did
@@ -196,6 +211,7 @@ pub fn cmp_quality(a: &Score, b: &Score) -> Ordering {
     b.attempted
         .cmp(&a.attempted)
         .then(b.green.cmp(&a.green))
+        .then(red_idle_penalty(a).cmp(&red_idle_penalty(b)))
         .then(a.failed.cmp(&b.failed))
         .then(b.passed.cmp(&a.passed))
         .then(a.lint_warnings.cmp(&b.lint_warnings))
@@ -328,6 +344,35 @@ test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; fini
             ..base_score()
         };
         assert_eq!(cmp_scores(&red, &ghost), Ordering::Less);
+    }
+
+    #[test]
+    fn red_progress_beats_red_do_nothing() {
+        // Exit-code-only test runner: no counts, both RED. The attempt that
+        // did real work must outrank the empty diff, or the evolve loop gets
+        // starved of evidence (found by the e2e gauntlet, not unit tests).
+        let progress = Score {
+            green: false,
+            passed: 0,
+            failed: 0,
+            diff_lines: 2,
+            ..base_score()
+        };
+        let do_nothing = Score {
+            green: false,
+            passed: 0,
+            failed: 0,
+            diff_lines: 0,
+            ..base_score()
+        };
+        assert_eq!(cmp_scores(&progress, &do_nothing), Ordering::Less);
+        assert_eq!(cmp_quality(&progress, &do_nothing), Ordering::Less);
+        // But GREEN with an empty diff is still fine and still wins.
+        let green_idle = Score {
+            diff_lines: 0,
+            ..base_score()
+        };
+        assert_eq!(cmp_scores(&green_idle, &progress), Ordering::Less);
     }
 
     #[tokio::test]
