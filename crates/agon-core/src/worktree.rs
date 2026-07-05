@@ -1,0 +1,204 @@
+//! Isolated git worktrees — one per racing agent.
+//!
+//! A worktree is a second working directory attached to the same repository: it
+//! has its own files, branch, and index but shares the one `.git` object store,
+//! so creating one is cheap (no history is copied). That isolation is what lets
+//! N agents edit the same repo at once without clobbering each other.
+//!
+//! We shell out to the `git` binary (via `tokio::process`) rather than use the
+//! `git2` crate, because `git2::Worktree` is `!Send + !Sync` and would fight a
+//! design whose whole point is running things in parallel.
+
+use anyhow::{bail, Context, Result};
+use std::path::{Path, PathBuf};
+use tokio::process::Command;
+
+/// A git worktree that removes itself (and its branch) when it goes out of scope.
+///
+/// This is RAII: the cleanup lives in `Drop`, so a caller can't forget to remove
+/// the worktree, and it still gets cleaned up if the surrounding code returns
+/// early with `?` or panics.
+pub struct WorktreeGuard {
+    repo: PathBuf,
+    path: PathBuf,
+    branch: String,
+}
+
+impl WorktreeGuard {
+    /// Add a worktree of `repo` at `path`, checked out to a new `branch` that
+    /// starts at `base` (a commit-ish such as a SHA or `"HEAD"`).
+    ///
+    /// Starting every agent from the *same* `base` is what makes the race fair.
+    pub async fn create(repo: &Path, path: &Path, branch: &str, base: &str) -> Result<Self> {
+        let output = Command::new("git")
+            .current_dir(repo)
+            .args(["worktree", "add", "-b", branch])
+            .arg(path)
+            .arg(base)
+            .output()
+            .await
+            .context("failed to spawn `git worktree add`")?;
+
+        if !output.status.success() {
+            bail!(
+                "git worktree add failed: {}",
+                String::from_utf8_lossy(&output.stderr).trim()
+            );
+        }
+
+        Ok(Self {
+            repo: repo.to_path_buf(),
+            path: path.to_path_buf(),
+            branch: branch.to_string(),
+        })
+    }
+
+    /// Path to the isolated checkout the agent should work in.
+    pub fn path(&self) -> &Path {
+        &self.path
+    }
+}
+
+impl Drop for WorktreeGuard {
+    fn drop(&mut self) {
+        // `Drop` is synchronous and can't `.await` or return an error, so we use
+        // the blocking std::process here and only log on failure. The Tokio
+        // `Command` can't be awaited from inside `drop`.
+        cleanup(&self.repo, &self.path, &self.branch);
+    }
+}
+
+/// Best-effort removal of a worktree and its branch.
+///
+/// Used by `Drop` and to sweep leftovers from a previous crashed run. Errors are
+/// deliberately ignored: if the worktree is already gone there's nothing to do.
+pub fn cleanup(repo: &Path, path: &Path, branch: &str) {
+    // Output is silenced because "nothing to remove" is a normal outcome (e.g.
+    // sweeping before the very first run), and we don't want that noise.
+    let _ = std::process::Command::new("git")
+        .current_dir(repo)
+        .args(["worktree", "remove", "--force"])
+        .arg(path)
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .status();
+    let _ = std::process::Command::new("git")
+        .current_dir(repo)
+        .args(["branch", "-D", branch])
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .status();
+}
+
+/// Capture the repo's current commit, so every agent starts from identical state.
+pub async fn head_sha(repo: &Path) -> Result<String> {
+    let output = Command::new("git")
+        .current_dir(repo)
+        .args(["rev-parse", "HEAD"])
+        .output()
+        .await
+        .context("failed to spawn `git rev-parse`")?;
+
+    if !output.status.success() {
+        bail!(
+            "git rev-parse HEAD failed: {}",
+            String::from_utf8_lossy(&output.stderr).trim()
+        );
+    }
+
+    let sha = String::from_utf8(output.stdout).context("git printed invalid UTF-8")?;
+    Ok(sha.trim().to_string())
+}
+
+/// Reap stale worktree bookkeeping (entries whose directories were deleted out
+/// from under git). Cheap to run at startup to recover from a crashed run.
+pub async fn prune(repo: &Path) -> Result<()> {
+    let status = Command::new("git")
+        .current_dir(repo)
+        .args(["worktree", "prune"])
+        .status()
+        .await
+        .context("failed to spawn `git worktree prune`")?;
+
+    if !status.success() {
+        bail!("git worktree prune failed");
+    }
+    Ok(())
+}
+
+/// The repo's worktrees, one per line (`git worktree list`). Handy for the demo
+/// and tests.
+pub async fn list(repo: &Path) -> Result<String> {
+    let output = Command::new("git")
+        .current_dir(repo)
+        .args(["worktree", "list"])
+        .output()
+        .await
+        .context("failed to spawn `git worktree list`")?;
+
+    Ok(String::from_utf8_lossy(&output.stdout).trim().to_string())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use tempfile::tempdir;
+
+    /// Run a git command in `dir`, failing the test if git returns non-zero.
+    async fn git(dir: &Path, args: &[&str]) -> Result<()> {
+        let status = Command::new("git")
+            .current_dir(dir)
+            .args(args)
+            .status()
+            .await?;
+        if !status.success() {
+            bail!("git {args:?} failed");
+        }
+        Ok(())
+    }
+
+    /// A throwaway repo with a single (empty) commit, so worktrees have a base.
+    async fn init_repo(dir: &Path) -> Result<()> {
+        git(dir, &["init", "-q", "-b", "main"]).await?;
+        git(
+            dir,
+            &[
+                "-c",
+                "user.email=test@agon.dev",
+                "-c",
+                "user.name=test",
+                "commit",
+                "--allow-empty",
+                "-q",
+                "-m",
+                "init",
+            ],
+        )
+        .await?;
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn worktree_is_created_then_cleaned_up_on_drop() -> Result<()> {
+        let tmp = tempdir()?;
+        let repo = tmp.path().join("repo");
+        std::fs::create_dir(&repo)?;
+        init_repo(&repo).await?;
+
+        let base = head_sha(&repo).await?;
+        let wt = tmp.path().join("agent-0");
+        let branch = "agon/test/agent-0";
+
+        {
+            let guard = WorktreeGuard::create(&repo, &wt, branch, &base).await?;
+            assert!(guard.path().exists(), "worktree directory should exist");
+            assert!(
+                list(&repo).await?.contains("agent-0"),
+                "new worktree should appear in `git worktree list`"
+            );
+        } // guard dropped here -> its Drop removes the worktree + branch
+
+        assert!(!wt.exists(), "worktree directory should be gone after drop");
+        Ok(())
+    }
+}

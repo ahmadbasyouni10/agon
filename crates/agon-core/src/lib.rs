@@ -1,3 +1,5 @@
+pub mod worktree;
+
 use anyhow::{Context, Result};
 use serde::{Deserialize, Serialize};
 
