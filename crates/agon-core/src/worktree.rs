@@ -126,6 +126,71 @@ pub async fn prune(repo: &Path) -> Result<()> {
     Ok(())
 }
 
+/// What an agent changed in its worktree, relative to the shared base commit.
+pub struct DiffStats {
+    /// Added + removed lines across all files — the "how invasive was this
+    /// fix" number the judge uses as a tie-breaker.
+    pub changed_lines: u64,
+    /// The full patch (`git diff` text). This is the actual product of a race:
+    /// the winner's patch is what the user applies to their real checkout.
+    pub patch: String,
+}
+
+/// Measure everything the agent did in `workdir` since `base`.
+///
+/// We `git add -A` first: brand-new files an agent created are invisible to
+/// `git diff` until they're tracked, and "the fix was a new file" is common.
+/// Staging inside a throwaway worktree is harmless — the branch dies with it.
+pub async fn diff_stats(workdir: &Path, base: &str) -> Result<DiffStats> {
+    let add = Command::new("git")
+        .current_dir(workdir)
+        .args(["add", "-A"])
+        .output()
+        .await
+        .context("failed to spawn `git add -A`")?;
+    if !add.status.success() {
+        bail!(
+            "git add -A failed: {}",
+            String::from_utf8_lossy(&add.stderr).trim()
+        );
+    }
+
+    // --numstat prints "added<TAB>removed<TAB>path" per file — trivially
+    // machine-readable, unlike the human-oriented --stat.
+    let numstat = Command::new("git")
+        .current_dir(workdir)
+        .args(["diff", "--cached", "--numstat", base])
+        .output()
+        .await
+        .context("failed to spawn `git diff --numstat`")?;
+    if !numstat.status.success() {
+        bail!(
+            "git diff --numstat failed: {}",
+            String::from_utf8_lossy(&numstat.stderr).trim()
+        );
+    }
+    let mut changed_lines = 0u64;
+    for line in String::from_utf8_lossy(&numstat.stdout).lines() {
+        let mut cols = line.split_whitespace();
+        // Binary files show "-" for both counts; unwrap_or(0) skips them.
+        let added: u64 = cols.next().and_then(|s| s.parse().ok()).unwrap_or(0);
+        let removed: u64 = cols.next().and_then(|s| s.parse().ok()).unwrap_or(0);
+        changed_lines += added + removed;
+    }
+
+    let patch = Command::new("git")
+        .current_dir(workdir)
+        .args(["diff", "--cached", base])
+        .output()
+        .await
+        .context("failed to spawn `git diff`")?;
+
+    Ok(DiffStats {
+        changed_lines,
+        patch: String::from_utf8_lossy(&patch.stdout).into_owned(),
+    })
+}
+
 /// The repo's worktrees, one per line (`git worktree list`). Handy for the demo
 /// and tests.
 pub async fn list(repo: &Path) -> Result<String> {

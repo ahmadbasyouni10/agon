@@ -1,25 +1,243 @@
+//! agon — race AI coding agents on one task; the repo's tests pick the winner.
+//!
+//! This binary is deliberately thin: parse args, call `agon-core`, print what
+//! comes back over the events channel. All real logic lives in the library so
+//! a TUI (Phase 6) can replace this file without touching the engine.
+
+use std::path::PathBuf;
+use std::time::Duration;
+
+use agon_core::agent::AgentSpec;
+use agon_core::race::{self, RaceConfig, RaceEvent, RaceOutcome};
 use agon_core::worktree::{self, WorktreeGuard};
 use anyhow::{Context, Result};
-use std::path::PathBuf;
+use clap::{Parser, Subcommand};
+use tokio::sync::mpsc;
 
-/// Phase 1 demo: give N "agents" their own isolated worktree of the current
-/// repo, prove they exist side by side, then let RAII clean them all up.
+#[derive(Parser)]
+#[command(
+    name = "agon",
+    about = "Race AI coding agents on one task; the repo's real tests pick the winner.",
+    version
+)]
+struct Cli {
+    #[command(subcommand)]
+    command: Cmd,
+}
+
+#[derive(Subcommand)]
+enum Cmd {
+    /// Race agents on a real repo and print ranked verdicts.
+    Race {
+        /// The task, in plain English (quote it).
+        task: String,
+        /// Repo to race in (defaults to the current directory).
+        #[arg(long, default_value = ".")]
+        repo: PathBuf,
+        /// Comma-separated agents: claude | codex | ollama:<model> |
+        /// custom:<name>=<shell command>.
+        #[arg(long, default_value = "ollama:qwen3.5:9b", value_delimiter = ',')]
+        agents: Vec<String>,
+        /// Shell command the judge runs in each worktree.
+        #[arg(long, default_value = "cargo test")]
+        test_cmd: String,
+        /// Per-agent time budget in seconds.
+        #[arg(long, default_value_t = 300)]
+        timeout_secs: u64,
+        /// Where to save the winning patch.
+        #[arg(long)]
+        save_patch: Option<PathBuf>,
+    },
+    /// Zero-setup proof the whole machine works: builds a throwaway repo with
+    /// a failing check and races three scripted agents on it.
+    DemoRace,
+    /// The Phase-1 worktree demo: create 3 isolated worktrees, list them,
+    /// watch RAII clean them up.
+    DemoWorktrees,
+}
+
 #[tokio::main]
 async fn main() -> Result<()> {
+    match Cli::parse().command {
+        Cmd::Race {
+            task,
+            repo,
+            agents,
+            test_cmd,
+            timeout_secs,
+            save_patch,
+        } => {
+            let agents = agents
+                .iter()
+                .map(|s| AgentSpec::parse(s))
+                .collect::<Result<Vec<_>>>()?;
+            let repo = repo.canonicalize().context("repo path does not exist")?;
+            let cfg = RaceConfig {
+                task,
+                agents,
+                test_cmd,
+                agent_timeout: Duration::from_secs(timeout_secs),
+                test_timeout: Duration::from_secs(timeout_secs),
+            };
+            let outcome = race_with_live_output(&repo, cfg).await?;
+            report(&outcome, save_patch.as_deref())?;
+        }
+        Cmd::DemoRace => demo_race().await?,
+        Cmd::DemoWorktrees => demo_worktrees().await?,
+    }
+    Ok(())
+}
+
+/// Run a race while printing progress lines as they arrive.
+///
+/// The engine sends `RaceEvent`s into a channel; we consume them here. Note
+/// the shape: the race runs as its own spawned task while THIS task sits on
+/// the receiver — two halves of the engine↔UI seam.
+async fn race_with_live_output(repo: &std::path::Path, cfg: RaceConfig) -> Result<RaceOutcome> {
+    println!(
+        "racing {} agent(s) · task: {:?}\n",
+        cfg.agents.len(),
+        cfg.task
+    );
+    let (tx, mut rx) = mpsc::channel::<RaceEvent>(64);
+    let repo = repo.to_path_buf();
+    let race_task = tokio::spawn(async move { race::run_race(&repo, cfg, tx).await });
+
+    // This loop ends when the race finishes, because run_race drops every
+    // sender clone at that point and `recv()` then returns None. No flags,
+    // no "done" message — channel closure IS the completion signal.
+    while let Some(event) = rx.recv().await {
+        match event {
+            RaceEvent::Started { agent } => println!("▶ {agent}: started"),
+            RaceEvent::AgentFinished { agent, summary } => println!("■ {agent}: {summary}"),
+            RaceEvent::Judged { agent, summary } => println!("⚖ {agent}: {summary}"),
+        }
+    }
+
+    race_task.await.context("race task panicked")?
+}
+
+/// Print the podium and optionally save the winning patch.
+fn report(outcome: &RaceOutcome, save_patch: Option<&std::path::Path>) -> Result<()> {
+    println!(
+        "\n=== VERDICT (base {}) ===",
+        &outcome.base[..12.min(outcome.base.len())]
+    );
+    for (i, v) in outcome.verdicts.iter().enumerate() {
+        let medal = match i {
+            0 => "🥇",
+            1 => "🥈",
+            2 => "🥉",
+            _ => "  ",
+        };
+        println!("{medal} {} — {}", v.agent, v.explanation);
+    }
+
+    let Some(winner) = outcome.winner() else {
+        return Ok(());
+    };
+    if winner.patch.is_empty() {
+        println!("\nwinner produced no diff — nothing to apply");
+        return Ok(());
+    }
+
+    let path = save_patch
+        .map(|p| p.to_path_buf())
+        .unwrap_or_else(default_patch_path);
+    if let Some(parent) = path.parent() {
+        std::fs::create_dir_all(parent).ok();
+    }
+    std::fs::write(&path, &winner.patch)
+        .with_context(|| format!("could not save patch to {}", path.display()))?;
+    println!(
+        "\nwinning patch ({} lines changed) saved to {}\napply it with:  git apply {}",
+        winner.score.diff_lines,
+        path.display(),
+        path.display()
+    );
+    Ok(())
+}
+
+fn default_patch_path() -> PathBuf {
+    let home = std::env::var("HOME").unwrap_or_else(|_| ".".into());
+    PathBuf::from(home).join(".agon/last-winner.patch")
+}
+
+/// Self-contained demo: fixture repo + three scripted agents. Zero setup, no
+/// AI calls, finishes in seconds — run this first when you come back to the
+/// project and want to SEE the machine work end to end.
+async fn demo_race() -> Result<()> {
+    use tokio::process::Command;
+
+    let tmp = tempfile::tempdir()?;
+    let repo = tmp.path().join("demo-project");
+    std::fs::create_dir(&repo)?;
+
+    // The "project": a wrong greeting + a shell test that demands the right one.
+    std::fs::write(repo.join("greeting.txt"), "goodbye\n")?;
+    std::fs::write(
+        repo.join("check.sh"),
+        "grep -q '^hello agon$' greeting.txt && echo PASS || { echo FAIL; exit 1; }\n",
+    )?;
+    for args in [
+        vec!["init", "-q", "-b", "main"],
+        vec!["add", "-A"],
+        vec![
+            "-c",
+            "user.email=demo@agon.dev",
+            "-c",
+            "user.name=demo",
+            "commit",
+            "-q",
+            "-m",
+            "demo fixture",
+        ],
+    ] {
+        let status = Command::new("git")
+            .current_dir(&repo)
+            .args(&args)
+            .status()
+            .await?;
+        anyhow::ensure!(status.success(), "git {args:?} failed");
+    }
+
+    println!("demo project: greeting.txt says 'goodbye', check.sh wants 'hello agon'\n");
+    let cfg = RaceConfig {
+        task: "make check.sh pass".into(),
+        agents: vec![
+            AgentSpec::Custom {
+                name: "surgical-sam".into(),
+                command: "sleep 1; printf 'hello agon\\n' > greeting.txt; true".into(),
+            },
+            AgentSpec::Custom {
+                name: "wrong-wanda".into(),
+                command: "printf 'hola agon\\n' > greeting.txt; true".into(),
+            },
+            AgentSpec::Custom {
+                name: "crashing-carl".into(),
+                command: "echo 'segfault (pretend)'; exit 1".into(),
+            },
+        ],
+        test_cmd: "sh check.sh".into(),
+        agent_timeout: Duration::from_secs(30),
+        test_timeout: Duration::from_secs(30),
+    };
+    let outcome = race_with_live_output(&repo, cfg).await?;
+    report(&outcome, None)?;
+    println!("\n(that patch came from a real git worktree that has already cleaned itself up)");
+    Ok(())
+}
+
+/// The original Phase-1 demo, kept because it isolates ONE concept: worktree
+/// lifecycle + RAII cleanup, nothing else.
+async fn demo_worktrees() -> Result<()> {
     const N: usize = 3;
-
-    // The repo to race in — here, the agon repo itself (run from its root).
     let repo = std::env::current_dir().context("cannot read the current directory")?;
-
-    // Pin the commit every agent starts from, so the race is fair.
     let base = worktree::head_sha(&repo).await?;
     println!("base commit: {base}\n");
 
-    // Worktrees live under ~/.agon/runs (outside the repo, so they're gitignored).
     let home = std::env::var("HOME").context("HOME is not set")?;
     let runs = PathBuf::from(home).join(".agon/runs");
-
-    // Sweep anything a previous crashed run left behind, then start clean.
     for i in 0..N {
         worktree::cleanup(
             &repo,
@@ -39,16 +257,11 @@ async fn main() -> Result<()> {
             println!("agent {i}: {}", guard.path().display());
             agents.push(guard);
         }
-
         println!("\n--- git worktree list (agents are alive) ---");
         println!("{}", worktree::list(&repo).await?);
-
-        // `agents` goes out of scope here, so each WorktreeGuard's Drop runs and
-        // removes its worktree + branch. We never call cleanup by hand.
-    }
+    } // guards drop here → each Drop removes its worktree + branch
 
     println!("\n--- git worktree list (after the agents were dropped) ---");
     println!("{}", worktree::list(&repo).await?);
-
     Ok(())
 }

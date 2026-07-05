@@ -6,4 +6,6 @@ edition = "2021"
 [dependencies]
 anyhow = "1.0.102"
 agon-core = { version = "0.1.0", path = "../agon-core" }
-tokio = { version = "1.52.3", features = ["rt-multi-thread", "macros"] }
+tokio = { version = "1.52.3", features = ["rt-multi-thread", "macros", "sync"] }
+clap = { version = "4.6.1", features = ["derive"] }
+tempfile = "3.27.0"

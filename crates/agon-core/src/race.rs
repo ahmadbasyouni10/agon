@@ -1,0 +1,297 @@
+//! The race — N agents, one task, one worktree each, judged at the finish line.
+//!
+//! This is where Tokio concurrency earns its keep. Each contender is a
+//! `tokio::spawn`ed task; a `JoinSet` owns them all so we can await "whoever
+//! finishes next" instead of a fixed order. Progress flows to the caller over
+//! an `mpsc` channel — the engine never prints, so a TUI can replace the CLI
+//! later without touching this file (CLAUDE.md: channels are the engine↔UI seam).
+
+use std::path::{Path, PathBuf};
+use std::time::Duration;
+
+use anyhow::{Context, Result};
+use tokio::sync::mpsc;
+use tokio::task::JoinSet;
+
+use crate::agent::{self, AgentSpec, AttemptOutcome};
+use crate::judge::{self, Score};
+use crate::worktree::{self, WorktreeGuard};
+
+/// Everything a race needs. One value in, so adding a knob later doesn't break
+/// every call site.
+#[derive(Debug, Clone)]
+pub struct RaceConfig {
+    pub task: String,
+    pub agents: Vec<AgentSpec>,
+    /// Shell command the judge runs in each worktree, e.g. `cargo test`.
+    pub test_cmd: String,
+    pub agent_timeout: Duration,
+    pub test_timeout: Duration,
+}
+
+/// Live progress, sent as things happen. The CLI prints these; a future TUI
+/// will render them as a bracket.
+#[derive(Debug)]
+pub enum RaceEvent {
+    Started { agent: String },
+    AgentFinished { agent: String, summary: String },
+    Judged { agent: String, summary: String },
+}
+
+/// One contender's final, judged result.
+#[derive(Debug)]
+pub struct Verdict {
+    pub agent: String,
+    pub score: Score,
+    /// Human-readable one-liner from the judge.
+    pub explanation: String,
+    /// The agent's actual patch — the product. Empty if it changed nothing.
+    pub patch: String,
+    /// Evidence: the tail of the test run in this agent's worktree.
+    pub test_tail: String,
+}
+
+/// A finished race: verdicts sorted best-first, plus the base everyone raced from.
+#[derive(Debug)]
+pub struct RaceOutcome {
+    pub base: String,
+    /// Ranked best → worst by `judge::cmp_scores`.
+    pub verdicts: Vec<Verdict>,
+}
+
+impl RaceOutcome {
+    pub fn winner(&self) -> Option<&Verdict> {
+        self.verdicts.first()
+    }
+}
+
+/// Race every configured agent on the same task and return ranked verdicts.
+///
+/// `events` is a channel *sender*; pass the receiving half to whatever is
+/// showing progress. Sends use `.ok()` because a UI that hung up (dropped its
+/// receiver) should never crash the race itself.
+pub async fn run_race(
+    repo: &Path,
+    cfg: RaceConfig,
+    events: mpsc::Sender<RaceEvent>,
+) -> Result<RaceOutcome> {
+    // Pin the starting line: every agent branches from this exact commit.
+    let base = worktree::head_sha(repo).await?;
+
+    // Recover bookkeeping from any previous crashed run before adding more.
+    worktree::prune(repo).await?;
+
+    let runs_root = runs_dir()?;
+    std::fs::create_dir_all(&runs_root).context("could not create ~/.agon/runs")?;
+
+    // A JoinSet is "a bag of running tasks you can drain in completion order".
+    // Each spawned future must be `'static` (it may outlive this stack frame),
+    // which is why everything it captures is moved in as an owned clone —
+    // that's the `let repo = repo.to_path_buf()` dance below, and it's the
+    // single most common borrow-checker lesson in async Rust.
+    let mut set: JoinSet<Result<Verdict>> = JoinSet::new();
+
+    for (i, spec) in cfg.agents.iter().enumerate() {
+        let repo = repo.to_path_buf();
+        let base = base.clone();
+        let spec = spec.clone();
+        let cfg = cfg.clone();
+        let events = events.clone();
+        // pid in the path lets two Agon processes coexist without colliding.
+        let wt_path = runs_root.join(format!("{}-agent-{i}", std::process::id()));
+        let branch = format!("agon/run-{}/agent-{i}", std::process::id());
+
+        set.spawn(async move {
+            events
+                .send(RaceEvent::Started { agent: spec.name() })
+                .await
+                .ok();
+            run_one(&repo, &base, &spec, &cfg, &wt_path, &branch, &events).await
+        });
+    }
+
+    // Drain in completion order. `join_next` yields Result<Result<Verdict>>:
+    // the outer layer is "did the task panic?", the inner is our own error.
+    let mut verdicts = Vec::new();
+    while let Some(joined) = set.join_next().await {
+        let verdict = joined.context("a contender task panicked")??;
+        verdicts.push(verdict);
+    }
+
+    verdicts.sort_by(|a, b| judge::cmp_scores(&a.score, &b.score));
+    Ok(RaceOutcome { base, verdicts })
+}
+
+/// One contender's full journey: worktree → attempt → judge → verdict.
+async fn run_one(
+    repo: &Path,
+    base: &str,
+    spec: &AgentSpec,
+    cfg: &RaceConfig,
+    wt_path: &Path,
+    branch: &str,
+    events: &mpsc::Sender<RaceEvent>,
+) -> Result<Verdict> {
+    // Sweep a leftover from a crashed run with the same pid/index, then create.
+    worktree::cleanup(repo, wt_path, branch);
+    let guard = WorktreeGuard::create(repo, wt_path, branch, base).await?;
+
+    let attempt = agent::run(spec, &cfg.task, guard.path(), cfg.agent_timeout).await;
+    events
+        .send(RaceEvent::AgentFinished {
+            agent: attempt.agent.clone(),
+            summary: match &attempt.outcome {
+                AttemptOutcome::Completed => format!("finished in {:.1?}", attempt.duration),
+                AttemptOutcome::TimedOut => "TIMED OUT".to_string(),
+                AttemptOutcome::Failed { reason } => format!("FAILED: {reason}"),
+            },
+        })
+        .await
+        .ok();
+
+    // Judge even failed attempts: `attempted: false` ranks them last with an
+    // honest explanation instead of silently dropping them from the results.
+    let attempted = matches!(attempt.outcome, AttemptOutcome::Completed);
+    let (report, diff) = if attempted {
+        let report = judge::run_tests(&cfg.test_cmd, guard.path(), cfg.test_timeout).await?;
+        let diff = worktree::diff_stats(guard.path(), base).await?;
+        (Some(report), Some(diff))
+    } else {
+        (None, None)
+    };
+
+    let (passed, failed) = report.as_ref().and_then(|r| r.counts).unwrap_or((0, 0));
+    let score = Score {
+        attempted,
+        green: report.as_ref().map(|r| r.exit_ok).unwrap_or(false),
+        passed,
+        failed,
+        diff_lines: diff.as_ref().map(|d| d.changed_lines).unwrap_or(0),
+        duration_ms: attempt.duration.as_millis(),
+    };
+    let explanation = judge::explain(&score);
+    events
+        .send(RaceEvent::Judged {
+            agent: attempt.agent.clone(),
+            summary: explanation.clone(),
+        })
+        .await
+        .ok();
+
+    Ok(Verdict {
+        agent: attempt.agent,
+        score,
+        explanation,
+        patch: diff.map(|d| d.patch).unwrap_or_default(),
+        test_tail: report.map(|r| r.tail).unwrap_or(attempt.output_tail),
+    })
+    // `guard` drops here → worktree + branch are removed. The patch text
+    // survives in the Verdict; the directory does not need to.
+}
+
+/// Worktrees live under `~/.agon/runs`, OUTSIDE the target repo, so they never
+/// pollute the user's project or its git status.
+fn runs_dir() -> Result<PathBuf> {
+    let home = std::env::var("HOME").context("HOME is not set")?;
+    Ok(PathBuf::from(home).join(".agon/runs"))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use tokio::process::Command;
+
+    async fn git(dir: &Path, args: &[&str]) -> Result<()> {
+        let status = Command::new("git")
+            .current_dir(dir)
+            .args(args)
+            .status()
+            .await?;
+        anyhow::ensure!(status.success(), "git {args:?} failed");
+        Ok(())
+    }
+
+    /// Build a tiny "project": greeting.txt is wrong, check.sh is its test
+    /// suite. No cargo/pytest needed — the test command is plain sh, so this
+    /// integration test is fast and dependency-free.
+    async fn init_fixture_repo(dir: &Path) -> Result<()> {
+        std::fs::write(dir.join("greeting.txt"), "goodbye\n")?;
+        std::fs::write(
+            dir.join("check.sh"),
+            "grep -q '^hello agon$' greeting.txt && echo PASS || { echo FAIL; exit 1; }\n",
+        )?;
+        git(dir, &["init", "-q", "-b", "main"]).await?;
+        git(dir, &["add", "-A"]).await?;
+        git(
+            dir,
+            &[
+                "-c",
+                "user.email=t@agon.dev",
+                "-c",
+                "user.name=t",
+                "commit",
+                "-q",
+                "-m",
+                "fixture",
+            ],
+        )
+        .await?;
+        Ok(())
+    }
+
+    /// End-to-end: a correct agent, a wrong agent, and a crasher race on the
+    /// same task; the judge must rank them correct > wrong > crasher.
+    #[tokio::test]
+    async fn full_race_ranks_correct_agent_first() -> Result<()> {
+        let tmp = tempfile::tempdir()?;
+        let repo = tmp.path().join("proj");
+        std::fs::create_dir(&repo)?;
+        init_fixture_repo(&repo).await?;
+
+        let cfg = RaceConfig {
+            task: "make check.sh pass".into(),
+            agents: vec![
+                AgentSpec::Custom {
+                    name: "wrong-fix".into(),
+                    command: "printf 'hola agon\\n' > greeting.txt; true".into(),
+                },
+                AgentSpec::Custom {
+                    name: "right-fix".into(),
+                    command: "printf 'hello agon\\n' > greeting.txt; true".into(),
+                },
+                AgentSpec::Custom {
+                    name: "crasher".into(),
+                    command: "exit 7".into(),
+                },
+            ],
+            test_cmd: "sh check.sh".into(),
+            agent_timeout: Duration::from_secs(20),
+            test_timeout: Duration::from_secs(20),
+        };
+
+        let (tx, mut rx) = mpsc::channel(64);
+        let outcome = run_race(&repo, cfg, tx).await?;
+
+        // Drain events: all three contenders reported start + finish.
+        let mut started = 0;
+        while let Ok(ev) = rx.try_recv() {
+            if matches!(ev, RaceEvent::Started { .. }) {
+                started += 1;
+            }
+        }
+        assert_eq!(started, 3);
+
+        let names: Vec<&str> = outcome.verdicts.iter().map(|v| v.agent.as_str()).collect();
+        assert_eq!(names, ["right-fix", "wrong-fix", "crasher"]);
+
+        let winner = outcome.winner().unwrap();
+        assert!(winner.score.green);
+        assert!(winner.patch.contains("hello agon"), "patch is the product");
+        assert!(!outcome.verdicts[1].score.green);
+        assert!(!outcome.verdicts[2].score.attempted);
+
+        // Worktrees must be gone: RAII cleaned up after every contender.
+        assert!(worktree::list(&repo).await?.lines().count() <= 1);
+        Ok(())
+    }
+}

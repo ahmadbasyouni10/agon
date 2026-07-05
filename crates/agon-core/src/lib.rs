@@ -1,3 +1,8 @@
+pub mod agent;
+pub mod exercises;
+pub mod judge;
+pub mod patch;
+pub mod race;
 pub mod worktree;
 
 use anyhow::{Context, Result};
@@ -65,7 +70,7 @@ mod tests {
     #[test]
     fn request_serializes_to_ollama_shape() {
         let request = ChatRequest {
-            model: "qwen2.5:7b",
+            model: "qwen3.5:9b",
             messages: vec![Message {
                 role: "user",
                 content: "hi",
@@ -74,7 +79,7 @@ mod tests {
         };
         let json = serde_json::to_value(&request).unwrap();
 
-        assert_eq!(json["model"], "qwen2.5:7b");
+        assert_eq!(json["model"], "qwen3.5:9b");
         assert_eq!(json["messages"][0]["role"], "user");
         assert_eq!(json["messages"][0]["content"], "hi");
         assert_eq!(json["stream"], false);
