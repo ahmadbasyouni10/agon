@@ -254,6 +254,15 @@ async fn run_inner(
                             Screen::Review { ref applied, .. } => applied.clone(),
                             Screen::Live => None,
                         };
+                        // Quitting mid-race: abort the engine task and reap its
+                        // agent process groups + worktrees, or a `claude` agent
+                        // keeps billing after the TUI is gone (same footgun the
+                        // Ctrl-C handler guards). Safe: this is the only race in
+                        // the process.
+                        if let Some(handle) = engine.take() {
+                            handle.abort();
+                            agon_core::cleanup::reap_all();
+                        }
                         return Ok(app.outcome.map(|outcome| TuiResult {
                             outcome,
                             rounds_run: app.rounds_run,
