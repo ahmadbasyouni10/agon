@@ -30,6 +30,15 @@ fn max_parallel() -> usize {
         .max(1)
 }
 
+/// How many times to rerun a RED test result before trusting it (opt-in via
+/// `AGON_TEST_RERUNS`; 0 = off, the default). Defends against flaky suites.
+fn flaky_reruns() -> u32 {
+    std::env::var("AGON_TEST_RERUNS")
+        .ok()
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(0)
+}
+
 use crate::agent::{self, AttemptOutcome, Contender};
 use crate::judge::{self, Score};
 use crate::worktree::{self, WorktreeGuard};
@@ -357,7 +366,21 @@ pub(crate) async fn attempt_and_judge(
         // apply — and inflate the diff-size judging tier. The patch must be
         // exactly what the agent wrote, nothing the test run produced.
         let diff = worktree::diff_stats(guard.path(), base).await?;
-        let report = judge::run_tests(&cfg.test_cmd, guard.path(), cfg.test_timeout).await?;
+        let mut report = judge::run_tests(&cfg.test_cmd, guard.path(), cfg.test_timeout).await?;
+        // Flaky-test tolerance (opt-in, AGON_TEST_RERUNS): a RED result is
+        // rerun; if it flips to GREEN the suite was flaky, so we don't sink an
+        // otherwise-good agent on a fluke. Green is never rerun — a stable pass
+        // is a pass.
+        let reruns = flaky_reruns();
+        if !report.exit_ok && reruns > 0 {
+            for _ in 0..reruns {
+                let retry = judge::run_tests(&cfg.test_cmd, guard.path(), cfg.test_timeout).await?;
+                if retry.exit_ok {
+                    report = retry;
+                    break;
+                }
+            }
+        }
         let lint_warnings = match &cfg.lint_cmd {
             Some(lint) => judge::run_lint(lint, guard.path(), cfg.test_timeout).await?,
             None => 0,
