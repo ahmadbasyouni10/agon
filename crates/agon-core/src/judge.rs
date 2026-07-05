@@ -21,7 +21,7 @@ pub struct TestReport {
     /// test runner, even ones we can't parse.
     pub exit_ok: bool,
     /// Parsed `(passed, failed)` counts when the output format is one we
-    /// understand (currently cargo; pytest is a guided exercise, see exercises.rs).
+    /// understand (currently cargo; other runners fall back to the exit code).
     pub counts: Option<(u32, u32)>,
     /// Last chunk of output — the evidence quoted in verdicts and (in multi-round mode)
     /// fed back into the next generation's prompts.

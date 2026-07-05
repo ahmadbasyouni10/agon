@@ -2,7 +2,7 @@
 //!
 //! This binary is deliberately thin: parse args, call `agon-core`, print what
 //! comes back over the events channel. All real logic lives in the library so
-//! a TUI (Phase 6) can replace this file without touching the engine.
+//! a TUI can replace this file without touching the engine.
 
 mod config;
 mod history;
@@ -200,7 +200,7 @@ enum Cmd {
         force: bool,
     },
     /// Skill ratings for THIS repo — which model actually wins on your code.
-    /// (Elo, scoped per repo; an OpenSkill port is a guided exercise.)
+    /// (Elo, scoped per repo.)
     Leaderboard {
         /// Which repo's board to show (defaults to the current directory).
         #[arg(long, default_value = ".")]
@@ -241,7 +241,7 @@ enum Cmd {
     /// Zero-setup proof the whole machine works: builds a throwaway repo with
     /// a failing check and races three scripted agents on it.
     DemoRace,
-    /// The Phase-1 worktree demo: create 3 isolated worktrees, list them,
+    /// The worktree demo: create 3 isolated worktrees, list them,
     /// watch RAII clean them up.
     DemoWorktrees,
 }
@@ -1493,7 +1493,7 @@ async fn demo_race() -> Result<()> {
     Ok(())
 }
 
-/// The original Phase-1 demo, kept because it isolates ONE concept: worktree
+/// The worktree demo, kept because it isolates ONE concept: worktree
 /// lifecycle + RAII cleanup, nothing else.
 async fn demo_worktrees() -> Result<()> {
     const N: usize = 3;

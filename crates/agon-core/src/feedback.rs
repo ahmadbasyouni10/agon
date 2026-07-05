@@ -5,9 +5,6 @@
 //! is *selection with evidence*: every round after the first, agents receive
 //! the best attempt so far AND the exact test failure it still produces. Fresh
 //! context + hard evidence + competition — that's the whole loop thesis.
-//!
-//! (`exercises.rs` includes designing this prompt as a guided exercise; this is
-//! the reference implementation.)
 
 use crate::race::Verdict;
 
