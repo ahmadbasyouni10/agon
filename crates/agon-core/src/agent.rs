@@ -95,14 +95,22 @@ pub struct Persona {
 /// Resolve a built-in persona by name, or `None` if it isn't one.
 pub fn builtin_persona(name: &str) -> Option<Persona> {
     let prompt = match name {
-        "surgical" => "STRATEGY: Make the smallest, cleanest change that fixes the \
-            problem. Touch as few lines as possible; do not refactor unrelated code.",
-        "bold" => "STRATEGY: Fix the root cause even if it takes a larger refactor. \
-            Prefer the cleanest final design over the smallest diff.",
-        "test-first" => "STRATEGY: First add a test that reproduces the problem, then \
-            make it pass. Favor stronger coverage.",
-        "cautious" => "STRATEGY: Prefer a minimal, low-risk fix. Avoid new dependencies \
-            and avoid changing public APIs or behavior beyond the task.",
+        "surgical" => {
+            "STRATEGY: Make the smallest, cleanest change that fixes the \
+            problem. Touch as few lines as possible; do not refactor unrelated code."
+        }
+        "bold" => {
+            "STRATEGY: Fix the root cause even if it takes a larger refactor. \
+            Prefer the cleanest final design over the smallest diff."
+        }
+        "test-first" => {
+            "STRATEGY: First add a test that reproduces the problem, then \
+            make it pass. Favor stronger coverage."
+        }
+        "cautious" => {
+            "STRATEGY: Prefer a minimal, low-risk fix. Avoid new dependencies \
+            and avoid changing public APIs or behavior beyond the task."
+        }
         _ => return None,
     };
     Some(Persona {

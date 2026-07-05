@@ -1,16 +1,10 @@
 //! Persistent skill ratings — "which agent actually wins on YOUR codebase?"
 //!
-//! v1 is classic Elo, applied pairwise down the podium: the winner "beat"
-//! everyone ranked below it, second place beat everyone below it, and so on.
-//! Simple, battle-tested, and easy to reason about.
-//!
-//! ┌───────────────────────────────────────────────────────────────────┐
-//! │ AHMAD'S PHASE-5 EXERCISE: port OpenSkill (the Weng-Lin math you    │
-//! │ shipped for NeetCode Versus PR3) and replace Elo here. The seam is │
-//! │ `update_from_ranking` — same signature in, same Store out. Elo     │
-//! │ tracks one number; OpenSkill tracks (mu, sigma) and converges      │
-//! │ faster with better uncertainty handling. Your TS code is the spec. │
-//! └───────────────────────────────────────────────────────────────────┘
+//! The model is classic Elo, applied pairwise down the podium: the winner
+//! "beat" everyone ranked below it, second place beat everyone below it, and so
+//! on. Simple, battle-tested, and easy to reason about. A future upgrade to
+//! OpenSkill (Weng-Lin, tracks mu/sigma with better uncertainty handling) would
+//! slot in at `update_from_ranking` with the same signature.
 
 use std::collections::BTreeMap;
 use std::path::Path;
@@ -66,7 +60,9 @@ impl Store {
         match serde_json::from_str(&text) {
             Ok(store) => Ok(store),
             Err(_) => {
-                eprintln!("(ratings file was an old/corrupt format — starting a fresh leaderboard)");
+                eprintln!(
+                    "(ratings file was an old/corrupt format — starting a fresh leaderboard)"
+                );
                 Ok(Self::default())
             }
         }
@@ -228,8 +224,11 @@ mod tests {
         let tmp = tempfile::tempdir().unwrap();
         let path = tmp.path().join("ratings.json");
         // The OLD flat format {"agents": {...}} — must not hard-error.
-        std::fs::write(&path, r#"{"agents":{"claude":{"rating":1200,"races":5,"wins":4}}}"#)
-            .unwrap();
+        std::fs::write(
+            &path,
+            r#"{"agents":{"claude":{"rating":1200,"races":5,"wins":4}}}"#,
+        )
+        .unwrap();
         let loaded = Store::load(&path).unwrap();
         assert!(loaded.repos.is_empty(), "old format resets to fresh");
     }
