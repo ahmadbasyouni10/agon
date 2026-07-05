@@ -93,6 +93,10 @@ enum Cmd {
         /// Per-agent time budget in seconds.
         #[arg(long)]
         timeout_secs: Option<u64>,
+        /// Separate time budget for the test command (defaults to --timeout-secs).
+        /// Useful when a cold `cargo test` build far outlasts the agent's edit.
+        #[arg(long)]
+        test_timeout_secs: Option<u64>,
         /// Where to save the winning patch.
         #[arg(long)]
         save_patch: Option<PathBuf>,
@@ -253,6 +257,7 @@ async fn main() -> Result<()> {
             test_cmd,
             lint_cmd,
             timeout_secs,
+            test_timeout_secs,
             save_patch,
             apply,
             rounds,
@@ -282,7 +287,7 @@ async fn main() -> Result<()> {
                 lint_cmd: r.lint_cmd,
                 baseline: true,
                 agent_timeout: Duration::from_secs(r.timeout_secs),
-                test_timeout: Duration::from_secs(r.timeout_secs),
+                test_timeout: Duration::from_secs(test_timeout_secs.unwrap_or(r.timeout_secs)),
             };
 
             // The cockpit path: full-screen live view + interactive review.
