@@ -179,22 +179,14 @@ pub async fn run_race_from_base(
     // truth). Now a verdict can distinguish "fixed the broken test" from
     // "everything already passed and this agent changed nothing important".
     let baseline = if cfg.baseline {
-        let path = runs_root.join(format!("{run_id}-baseline"));
-        let branch = format!("agon/run-{run_id}/baseline");
-        worktree::cleanup(repo, &path, &branch);
-        let guard = WorktreeGuard::create(repo, &path, &branch, &base).await?;
-        let report = judge::run_tests(&cfg.test_cmd, guard.path(), cfg.test_timeout).await?;
-        let (passed, failed) = report.counts.unwrap_or((0, 0));
-        let baseline = Baseline {
-            green: report.exit_ok,
-            passed,
-            failed,
-        };
+        let baseline = probe_baseline(repo, &base, &cfg.test_cmd, cfg.test_timeout).await?;
         events
             .send(RaceEvent::BaselineChecked {
                 summary: format!(
-                    "baseline is {} ({passed} passed, {failed} failed)",
-                    if baseline.green { "GREEN" } else { "RED" }
+                    "baseline is {} ({} passed, {} failed)",
+                    if baseline.green { "GREEN" } else { "RED" },
+                    baseline.passed,
+                    baseline.failed
                 ),
             })
             .await
@@ -432,6 +424,37 @@ pub(crate) async fn attempt_and_judge(
 pub(crate) fn runs_dir() -> Result<PathBuf> {
     let home = std::env::var("HOME").context("HOME is not set")?;
     Ok(PathBuf::from(home).join(".agon/runs"))
+}
+
+/// Run the test command once on the untouched `base` commit, in a throwaway
+/// worktree (the user's checkout may be dirty — the base commit is the truth).
+/// This is the "what was already broken?" probe. Verify mode calls it up front,
+/// BEFORE spawning any attackers, so a suite that's already red costs one test
+/// run instead of a full billing race.
+pub async fn probe_baseline(
+    repo: &Path,
+    base: &str,
+    test_cmd: &str,
+    timeout: Duration,
+) -> Result<Baseline> {
+    let runs_root = runs_dir()?;
+    std::fs::create_dir_all(&runs_root).context("could not create ~/.agon/runs")?;
+    let id = format!(
+        "{}-{}-baseline",
+        std::process::id(),
+        RUN_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+    );
+    let path = runs_root.join(&id);
+    let branch = format!("agon/{id}");
+    worktree::cleanup(repo, &path, &branch);
+    let guard = WorktreeGuard::create(repo, &path, &branch, base).await?;
+    let report = judge::run_tests(test_cmd, guard.path(), timeout).await?;
+    let (passed, failed) = report.counts.unwrap_or((0, 0));
+    Ok(Baseline {
+        green: report.exit_ok,
+        passed,
+        failed,
+    })
 }
 
 #[cfg(test)]

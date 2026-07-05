@@ -9,6 +9,7 @@ use anyhow::{bail, Result};
 use tokio::sync::mpsc;
 
 use crate::race::{self, RaceConfig, RaceEvent, Verdict};
+use crate::worktree;
 
 /// The prompt every attacker receives, prepended to the shared brief.
 pub const ATTACK_BRIEF: &str = "You are RED-TEAMING this code. Add ONE new test \
@@ -36,27 +37,52 @@ pub async fn run_verify(
     cfg: RaceConfig,
     events: mpsc::Sender<RaceEvent>,
 ) -> Result<VerifyReport> {
-    let outcome = race::run_race(repo, cfg, events).await?;
-
-    let baseline_green = outcome.baseline.as_ref().map(|b| b.green).unwrap_or(false);
-    if !baseline_green {
+    // Probe the baseline BEFORE spawning any attacker: a red baseline means
+    // there's nothing to red-team (the code fails its own tests already), and
+    // we can say so for the price of one test run instead of a full billing
+    // race whose every result we'd have to throw away.
+    let base = worktree::head_sha(repo).await?;
+    let baseline = race::probe_baseline(repo, &base, &cfg.test_cmd, cfg.test_timeout).await?;
+    if !baseline.green {
         bail!(
             "the suite is already RED on HEAD — fix it before red-teaming \
              (verify needs a passing baseline to attribute a break to an attacker)"
         );
     }
 
+    // Baseline holds — now it's worth spending the race. `baseline: false` so we
+    // don't pay for a second, identical baseline run inside the race.
+    let cfg = RaceConfig {
+        baseline: false,
+        ..cfg
+    };
+    let outcome = race::run_race_from_base(repo, &base, cfg, events).await?;
+
     let mut breakers = Vec::new();
     let mut survivors = 0;
     for v in outcome.verdicts {
-        // A break = the attacker attempted, added a test (non-empty diff), and
-        // the suite went RED. An empty-suite result doesn't count as a break.
-        if v.score.attempted && !v.patch.is_empty() && !v.score.green && !v.score.empty_suite {
+        if !v.score.attempted {
+            continue;
+        }
+        // A genuine break: the attacker added a test (non-empty diff) and the
+        // suite went RED. When the runner reports counts, require at least one
+        // FAILED test — that distinguishes a real failing assertion from a red
+        // caused by a broken build or a deleted passing test. Exit-code-only
+        // runners (no parsed counts) fall back to the red exit code.
+        let added_a_test = !v.patch.is_empty();
+        let counts_parsed = v.score.passed > 0 || v.score.failed > 0;
+        let a_test_actually_failed = if counts_parsed {
+            v.score.failed > 0
+        } else {
+            true
+        };
+        if !v.score.green && !v.score.empty_suite && added_a_test && a_test_actually_failed {
             breakers.push(v);
-        } else if v.score.attempted {
+        } else {
             survivors += 1;
         }
     }
+    let baseline_green = baseline.green;
     // Best exploit first: smallest diff (cleanest repro), then most failures.
     breakers.sort_by(|a, b| {
         a.score
