@@ -87,9 +87,19 @@ enum Cmd {
         #[arg(long)]
         force: bool,
     },
-    /// Skill ratings across every race you've run — who actually wins on
-    /// your code. (Elo v1; an OpenSkill port is a guided exercise.)
-    Leaderboard,
+    /// Skill ratings for THIS repo — which model actually wins on your code.
+    /// (Elo, scoped per repo; an OpenSkill port is a guided exercise.)
+    Leaderboard {
+        /// Which repo's board to show (defaults to the current directory).
+        #[arg(long, default_value = ".")]
+        repo: PathBuf,
+        /// Show every repo's board, not just this one.
+        #[arg(long)]
+        all: bool,
+        /// Wipe ratings for this repo (with --all, wipe every repo).
+        #[arg(long)]
+        reset: bool,
+    },
     /// Zero-setup proof the whole machine works: builds a throwaway repo with
     /// a failing check and races three scripted agents on it.
     DemoRace,
@@ -150,7 +160,7 @@ async fn main() -> Result<()> {
                     if let Err(err) = history::append(&repo, &task, res.rounds_run, &res.outcome) {
                         eprintln!("(history not recorded: {err:#})");
                     }
-                    if let Err(err) = record_ratings(&res.outcome) {
+                    if let Err(err) = record_ratings(&repo, &res.outcome) {
                         eprintln!("(ratings not updated: {err:#})");
                     }
                     if let Some(agent) = res.applied_agent {
@@ -174,7 +184,7 @@ async fn main() -> Result<()> {
             if let Err(err) = history::append(&repo, &task, rounds_run, &best_outcome) {
                 eprintln!("(history not recorded: {err:#})");
             }
-            if let Err(err) = record_ratings(&best_outcome) {
+            if let Err(err) = record_ratings(&repo, &best_outcome) {
                 eprintln!("(ratings not updated: {err:#})");
             }
 
@@ -251,24 +261,37 @@ async fn main() -> Result<()> {
                 path.display()
             );
         }
-        Cmd::Leaderboard => {
-            let store = agon_core::ratings::Store::load(&ratings_path()?)?;
-            if store.agents.is_empty() {
-                println!("no rated races yet — run `agon race` a few times first");
+        Cmd::Leaderboard { repo, all, reset } => {
+            let path = ratings_path()?;
+            let mut store = agon_core::ratings::Store::load(&path)?;
+            let repo_key = repo_key(&repo);
+            if reset {
+                if all {
+                    store.reset_all();
+                    println!("cleared every repo's leaderboard");
+                } else {
+                    store.reset(&repo_key);
+                    println!("cleared the leaderboard for {repo_key}");
+                }
+                store.save(&path)?;
+            } else if all {
+                let repos = store.repo_keys();
+                if repos.is_empty() {
+                    println!("no rated races yet — run `agon race` a few times first");
+                }
+                for rk in repos {
+                    println!("\n{rk}");
+                    print_leaderboard(&store.leaderboard(rk));
+                }
             } else {
-                println!(
-                    "{:<4}{:<28}{:>8}  {:>6}  {:>5}",
-                    "#", "agent", "rating", "races", "wins"
-                );
-                for (i, (name, r)) in store.leaderboard().iter().enumerate() {
+                let board = store.leaderboard(&repo_key);
+                if board.is_empty() {
                     println!(
-                        "{:<4}{:<28}{:>8.0}  {:>6}  {:>5}",
-                        i + 1,
-                        name,
-                        r.rating,
-                        r.races,
-                        r.wins
+                        "no rated races yet on {repo_key} — run `agon race` a few times \
+                         (custom: agents aren't rated; use claude/codex/ollama:*)"
                     );
+                } else {
+                    print_leaderboard(&board);
                 }
             }
         }
@@ -375,17 +398,58 @@ async fn evolve_with_live_output(
     ))
 }
 
-/// Feed this race's podium into the persistent Elo store (~/.agon/ratings.json).
-fn record_ratings(outcome: &RaceOutcome) -> Result<()> {
-    // A one-agent race isn't a competition — nothing to rate.
-    if outcome.verdicts.len() < 2 {
+/// Feed this race's podium into the persistent PER-REPO Elo store.
+///
+/// Only real provider agents (claude / codex / ollama:*) are rated — ad-hoc
+/// `custom:` agents are scratch commands that would pollute the board — and
+/// names are deduped so a repeated agent never plays itself.
+fn record_ratings(repo: &std::path::Path, outcome: &RaceOutcome) -> Result<()> {
+    let mut seen = std::collections::HashSet::new();
+    let ranked: Vec<&str> = outcome
+        .verdicts
+        .iter()
+        .map(|v| v.agent.as_str())
+        .filter(|name| is_rateable_agent(name))
+        .filter(|name| seen.insert(*name))
+        .collect();
+    // Fewer than two rateable agents isn't a competition.
+    if ranked.len() < 2 {
         return Ok(());
     }
     let path = ratings_path()?;
     let mut store = agon_core::ratings::Store::load(&path)?;
-    let ranked: Vec<&str> = outcome.verdicts.iter().map(|v| v.agent.as_str()).collect();
-    store.update_from_ranking(&ranked);
+    store.update_from_ranking(&repo_key(repo), &ranked);
     store.save(&path)
+}
+
+/// Only the fixed-form provider agents are rated; custom scratch agents aren't.
+fn is_rateable_agent(name: &str) -> bool {
+    name == "claude" || name == "codex" || name.starts_with("ollama:")
+}
+
+/// A stable identity for a repo (its canonical path), used as the ratings key.
+fn repo_key(repo: &std::path::Path) -> String {
+    repo.canonicalize()
+        .unwrap_or_else(|_| repo.to_path_buf())
+        .to_string_lossy()
+        .into_owned()
+}
+
+fn print_leaderboard(board: &[(&str, &agon_core::ratings::AgentRating)]) {
+    println!(
+        "{:<4}{:<28}{:>8}  {:>6}  {:>5}",
+        "#", "agent", "rating", "races", "wins"
+    );
+    for (i, (name, r)) in board.iter().enumerate() {
+        println!(
+            "{:<4}{:<28}{:>8.0}  {:>6}  {:>5}",
+            i + 1,
+            name,
+            r.rating,
+            r.races,
+            r.wins
+        );
+    }
 }
 
 fn ratings_path() -> Result<PathBuf> {

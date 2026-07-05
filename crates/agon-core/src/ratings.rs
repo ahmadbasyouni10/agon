@@ -40,23 +40,36 @@ impl Default for AgentRating {
     }
 }
 
-/// All known agents' ratings. BTreeMap (not HashMap) so the JSON file and the
-/// leaderboard iterate in a stable order — diffs of the ratings file stay
-/// readable and tests stay deterministic.
+/// All ratings, scoped PER REPO. The whole pitch is "which model wins on YOUR
+/// codebase", so ratings from one repo must never bleed into another's — a
+/// model that's great at your Rust service tells you nothing about your Python
+/// scripts. The outer key is a repo identity (its canonical path); the inner
+/// map is that repo's agent → rating. BTreeMaps keep the JSON file and the
+/// leaderboard in a stable, diff-friendly order.
 #[derive(Debug, Default, Serialize, Deserialize)]
 pub struct Store {
-    pub agents: BTreeMap<String, AgentRating>,
+    #[serde(default)]
+    pub repos: BTreeMap<String, BTreeMap<String, AgentRating>>,
 }
 
 impl Store {
+    /// Load the store. A corrupt or OLD-FORMAT file resets to empty rather than
+    /// erroring — ratings are a derived cache, not user data, and a hard error
+    /// here would brick `agon race` over a throwaway file. (The pre-per-repo
+    /// flat format lands here and is discarded, which is the intended upgrade.)
     pub fn load(path: &Path) -> Result<Self> {
         if !path.exists() {
             return Ok(Self::default());
         }
         let text = std::fs::read_to_string(path)
             .with_context(|| format!("could not read {}", path.display()))?;
-        serde_json::from_str(&text)
-            .with_context(|| format!("corrupt ratings file {}", path.display()))
+        match serde_json::from_str(&text) {
+            Ok(store) => Ok(store),
+            Err(_) => {
+                eprintln!("(ratings file was an old/corrupt format — starting a fresh leaderboard)");
+                Ok(Self::default())
+            }
+        }
     }
 
     /// Write atomically: serialize to a temp file in the same directory, then
@@ -73,18 +86,22 @@ impl Store {
         std::fs::rename(&tmp, path).with_context(|| format!("could not replace {}", path.display()))
     }
 
-    /// Record one race: `ranked` is agent names, WINNER FIRST.
+    /// Record one race on `repo`: `ranked` is agent names, WINNER FIRST.
     ///
     /// Every ordered pair (i beats j for i < j) is an Elo match. Expected
     /// score uses the logistic curve: an agent 400 points stronger is a 10:1
     /// favorite; upsets therefore move ratings much harder than expected wins
     /// — which is exactly why a local model beating claude on your repo would
-    /// show up fast.
-    pub fn update_from_ranking(&mut self, ranked: &[&str]) {
+    /// show up fast. Callers must pass DEDUPED names (one entry per agent), or
+    /// an agent would play itself and corrupt its own rating.
+    pub fn update_from_ranking(&mut self, repo: &str, ranked: &[&str]) {
         // Read all current ratings first, then apply updates from that frozen
         // snapshot — updating in place mid-loop would let earlier pairs skew
         // later ones within the same race.
-        let before: Vec<f64> = ranked.iter().map(|name| self.entry(name).rating).collect();
+        let before: Vec<f64> = ranked
+            .iter()
+            .map(|name| self.entry(repo, name).rating)
+            .collect();
         let mut delta = vec![0.0; ranked.len()];
 
         for i in 0..ranked.len() {
@@ -97,7 +114,7 @@ impl Store {
         }
 
         for (ix, name) in ranked.iter().enumerate() {
-            let entry = self.entry(name);
+            let entry = self.entry(repo, name);
             entry.rating += delta[ix];
             entry.races += 1;
             if ix == 0 && ranked.len() > 1 {
@@ -106,13 +123,20 @@ impl Store {
         }
     }
 
-    fn entry(&mut self, name: &str) -> &mut AgentRating {
-        self.agents.entry(name.to_string()).or_default()
+    fn entry(&mut self, repo: &str, name: &str) -> &mut AgentRating {
+        self.repos
+            .entry(repo.to_string())
+            .or_default()
+            .entry(name.to_string())
+            .or_default()
     }
 
-    /// Ratings sorted best-first, for `agon leaderboard`.
-    pub fn leaderboard(&self) -> Vec<(&str, &AgentRating)> {
-        let mut rows: Vec<_> = self.agents.iter().map(|(n, r)| (n.as_str(), r)).collect();
+    /// One repo's ratings, sorted best-first, for `agon leaderboard`.
+    pub fn leaderboard(&self, repo: &str) -> Vec<(&str, &AgentRating)> {
+        let Some(agents) = self.repos.get(repo) else {
+            return Vec::new();
+        };
+        let mut rows: Vec<_> = agents.iter().map(|(n, r)| (n.as_str(), r)).collect();
         rows.sort_by(|a, b| {
             b.1.rating
                 .partial_cmp(&a.1.rating)
@@ -120,40 +144,71 @@ impl Store {
         });
         rows
     }
+
+    /// Repo keys that have any ratings (for a global/all view).
+    pub fn repo_keys(&self) -> Vec<&str> {
+        self.repos.keys().map(|s| s.as_str()).collect()
+    }
+
+    /// Forget one repo's ratings (`agon leaderboard --reset` in that repo).
+    pub fn reset(&mut self, repo: &str) {
+        self.repos.remove(repo);
+    }
+
+    /// Forget everything.
+    pub fn reset_all(&mut self) {
+        self.repos.clear();
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
 
+    const R: &str = "/repo/a";
+
     #[test]
     fn winner_gains_loser_drops_upsets_move_harder() {
         let mut store = Store::default();
-        store.update_from_ranking(&["a", "b"]);
-        let (a1, b1) = (store.agents["a"].rating, store.agents["b"].rating);
+        store.update_from_ranking(R, &["a", "b"]);
+        let (a1, b1) = (store.repos[R]["a"].rating, store.repos[R]["b"].rating);
         assert!(a1 > STARTING_RATING && b1 < STARTING_RATING);
         // Equal ratings → expected 0.5 → each moves exactly K/2.
         assert!((a1 - STARTING_RATING - K / 2.0).abs() < 1e-9);
 
         // Now the upset: b (weaker on paper) beats a. b must gain MORE than
         // the K/2 a favorite would have gained.
-        store.update_from_ranking(&["b", "a"]);
-        let b_gain = store.agents["b"].rating - b1;
+        store.update_from_ranking(R, &["b", "a"]);
+        let b_gain = store.repos[R]["b"].rating - b1;
         assert!(b_gain > K / 2.0, "upsets move ratings harder");
     }
 
     #[test]
     fn three_way_podium_updates_every_pair() {
         let mut store = Store::default();
-        store.update_from_ranking(&["gold", "silver", "bronze"]);
-        let g = store.agents["gold"].rating;
-        let s = store.agents["silver"].rating;
-        let b = store.agents["bronze"].rating;
+        store.update_from_ranking(R, &["gold", "silver", "bronze"]);
+        let g = store.repos[R]["gold"].rating;
+        let s = store.repos[R]["silver"].rating;
+        let b = store.repos[R]["bronze"].rating;
         assert!(g > s && s > b);
         // silver beat one and lost to one from equal footing → net zero.
         assert!((s - STARTING_RATING).abs() < 1e-9);
-        assert_eq!(store.agents["gold"].wins, 1);
-        assert_eq!(store.agents["silver"].wins, 0);
+        assert_eq!(store.repos[R]["gold"].wins, 1);
+        assert_eq!(store.repos[R]["silver"].wins, 0);
+    }
+
+    #[test]
+    fn ratings_are_isolated_per_repo() {
+        // The whole point: a race on repo A must not touch repo B's ratings.
+        let mut store = Store::default();
+        store.update_from_ranking("/repo/a", &["claude", "qwen"]);
+        assert!(store.repos.contains_key("/repo/a"));
+        assert!(!store.repos.contains_key("/repo/b"));
+        assert!(store.leaderboard("/repo/b").is_empty());
+        assert_eq!(store.leaderboard("/repo/a").len(), 2);
+
+        store.reset("/repo/a");
+        assert!(store.leaderboard("/repo/a").is_empty());
     }
 
     #[test]
@@ -161,10 +216,21 @@ mod tests {
         let tmp = tempfile::tempdir().unwrap();
         let path = tmp.path().join("ratings.json");
         let mut store = Store::default();
-        store.update_from_ranking(&["x", "y"]);
+        store.update_from_ranking(R, &["x", "y"]);
         store.save(&path).unwrap();
         let loaded = Store::load(&path).unwrap();
-        assert_eq!(loaded.agents["x"].races, 1);
-        assert!((loaded.agents["x"].rating - store.agents["x"].rating).abs() < 1e-9);
+        assert_eq!(loaded.repos[R]["x"].races, 1);
+        assert!((loaded.repos[R]["x"].rating - store.repos[R]["x"].rating).abs() < 1e-9);
+    }
+
+    #[test]
+    fn corrupt_or_old_format_resets_instead_of_erroring() {
+        let tmp = tempfile::tempdir().unwrap();
+        let path = tmp.path().join("ratings.json");
+        // The OLD flat format {"agents": {...}} — must not hard-error.
+        std::fs::write(&path, r#"{"agents":{"claude":{"rating":1200,"races":5,"wins":4}}}"#)
+            .unwrap();
+        let loaded = Store::load(&path).unwrap();
+        assert!(loaded.repos.is_empty(), "old format resets to fresh");
     }
 }
