@@ -298,11 +298,13 @@ async fn main() -> Result<()> {
                 if r.auto_apply_green {
                     eprintln!("(note: apply is interactive in --tui; config apply=\"green-only\" ignored)");
                 }
+                // Capture rateable names before the TUI consumes the config.
+                let rateable = rateable_names(&cfg.agents);
                 if let Some(res) = tui::run(&repo, cfg, r.rounds).await? {
                     if let Err(err) = history::append(&repo, &task, res.rounds_run, &res.outcome) {
                         eprintln!("(history not recorded: {err:#})");
                     }
-                    if let Err(err) = record_ratings(&repo, &res.outcome) {
+                    if let Err(err) = record_ratings(&repo, &res.outcome, &rateable) {
                         eprintln!("(ratings not updated: {err:#})");
                     }
                     if let Some(agent) = res.applied_agent {
@@ -453,6 +455,10 @@ fn pick_synthesizer(agents: &[Contender]) -> Option<Contender> {
 /// Run a configured race/evolve headlessly, then optionally synthesize, then
 /// record, save, apply, and report. The single source of truth for a non-TUI run.
 async fn run_headless(repo: &std::path::Path, cfg: RaceConfig, opts: HeadlessOpts) -> Result<()> {
+    // The race consumes cfg, so capture what we need from the contenders first:
+    // which names are rateable (by spec, not display name).
+    let rateable = rateable_names(&cfg.agents);
+
     // Synthesis needs the config + a synthesizer after the race consumes cfg,
     // so capture them upfront when requested.
     let synth_ctx = if opts.synthesize {
@@ -500,36 +506,68 @@ async fn run_headless(repo: &std::path::Path, cfg: RaceConfig, opts: HeadlessOpt
     if let Err(err) = history::append(repo, &opts.task, rounds_run, &best_outcome) {
         eprintln!("(history not recorded: {err:#})");
     }
-    if let Err(err) = record_ratings(repo, &best_outcome) {
+    if let Err(err) = record_ratings(repo, &best_outcome, &rateable) {
         eprintln!("(ratings not updated: {err:#})");
     }
 
-    // Save + apply in BOTH modes; --json keeps stdout pure (progress on stderr).
+    // The EFFECTIVE patch reproduces the full change. For TDD the winner's diff
+    // is implementation-only (the tests live in its base), so we prepend the
+    // generated tests — saved and applied as ONE atomic unit, never a two-step
+    // apply that could leave tests-without-implementation.
+    let effective_patch: Option<String> = best_outcome.winner().and_then(|w| {
+        if w.patch.is_empty() {
+            None
+        } else if let Some(prefix) = &opts.prefix_patch {
+            Some(format!("{prefix}\n{}", w.patch))
+        } else {
+            Some(w.patch.clone())
+        }
+    });
+
+    // Save + report in BOTH modes; --json keeps stdout pure (progress on stderr).
     let patch_file = if opts.json {
-        save_winner_patch(&best_outcome, opts.save_patch.as_deref())?
+        save_patch_text(effective_patch.as_deref(), opts.save_patch.as_deref())?
     } else {
-        report(&best_outcome, opts.save_patch.as_deref())?
+        report(
+            &best_outcome,
+            opts.save_patch.as_deref(),
+            effective_patch.as_deref(),
+        )?
     };
+
+    // Apply: ONE atomic `git apply` of the effective patch, and only for a
+    // GREEN, verified, non-empty winner (never a red / empty-suite / diff-less
+    // one). git apply validates the whole patch before touching anything, so
+    // it can't half-apply (tests without implementation).
     let applied = if opts.apply || opts.auto_apply_green {
-        // TDD: apply the generated tests first, then the winning implementation.
-        if let Some(prefix) = &opts.prefix_patch {
-            let winner_ok = best_outcome
-                .winner()
-                .map(|w| w.score.green && !w.score.empty_suite)
-                .unwrap_or(false);
-            if winner_ok {
-                git_apply_stdin(repo, prefix).context("failed to apply the generated tests")?;
+        let winner = best_outcome.winner();
+        let applicable = winner
+            .map(|w| w.score.green && !w.score.empty_suite && !w.patch.is_empty())
+            .unwrap_or(false);
+        match (applicable, &effective_patch, winner) {
+            (true, Some(patch), Some(w)) => {
+                git_apply_stdin(repo, patch)?;
+                let msg = format!("applied {}'s patch to {}", w.agent, repo.display());
+                if opts.json {
+                    eprintln!("{msg}");
+                } else {
+                    println!("{msg}");
+                }
+                Some(w.agent.clone())
+            }
+            _ => {
+                if let Some(w) = winner {
+                    if !w.score.green {
+                        eprintln!("--apply skipped: the winner's tests are RED — review manually");
+                    } else if w.score.empty_suite {
+                        eprintln!(
+                            "--apply skipped: GREEN but 0 tests ran (empty suite) — nothing verified"
+                        );
+                    }
+                }
+                None
             }
         }
-        let who = apply_winner(&best_outcome, repo)?;
-        if let Some(agent) = &who {
-            if opts.json {
-                eprintln!("applied {agent}'s patch to {}", repo.display());
-            } else {
-                println!("applied {agent}'s patch to {}", repo.display());
-            }
-        }
-        who
     } else {
         None
     };
@@ -843,6 +881,7 @@ async fn bench_command(
     let r = config::resolve(&repo, agents, test_cmd, None, None, Some(1))?;
     let contenders = parse_contenders(&r.agents)?;
     ensure_unique_agent_names(&contenders)?;
+    let rateable = rateable_names(&contenders);
 
     let text = std::fs::read_to_string(&tasks_file)
         .with_context(|| format!("could not read tasks file {}", tasks_file.display()))?;
@@ -870,7 +909,7 @@ async fn bench_command(
         };
         let outcome = race_silent(&repo, cfg).await?;
         // Each bench task is a rated race on this repo.
-        if let Err(err) = record_ratings(&repo, &outcome) {
+        if let Err(err) = record_ratings(&repo, &outcome, &rateable) {
             eprintln!("(ratings not updated: {err:#})");
         }
         outcomes.push(outcome);
@@ -1113,13 +1152,17 @@ async fn evolve_with_live_output(
 /// Only real provider agents (claude / codex / ollama:*) are rated — ad-hoc
 /// `custom:` agents are scratch commands that would pollute the board — and
 /// names are deduped so a repeated agent never plays itself.
-fn record_ratings(repo: &std::path::Path, outcome: &RaceOutcome) -> Result<()> {
+fn record_ratings(
+    repo: &std::path::Path,
+    outcome: &RaceOutcome,
+    rateable: &std::collections::HashSet<String>,
+) -> Result<()> {
     let mut seen = std::collections::HashSet::new();
     let ranked: Vec<&str> = outcome
         .verdicts
         .iter()
         .map(|v| v.agent.as_str())
-        .filter(|name| is_rateable_agent(name))
+        .filter(|name| rateable.contains(*name))
         .filter(|name| seen.insert(*name))
         .collect();
     // Fewer than two rateable agents isn't a competition.
@@ -1130,6 +1173,17 @@ fn record_ratings(repo: &std::path::Path, outcome: &RaceOutcome) -> Result<()> {
     let mut store = agon_core::ratings::Store::load(&path)?;
     store.update_from_ranking(&repo_key(repo), &ranked);
     store.save(&path)
+}
+
+/// The display names whose results should feed the leaderboard, decided by
+/// each contender's SPEC (not its display name) so a `custom:` scratch agent
+/// can never masquerade as a rated provider.
+fn rateable_names(agents: &[Contender]) -> std::collections::HashSet<String> {
+    agents
+        .iter()
+        .filter(|c| c.is_rateable())
+        .map(|c| c.name())
+        .collect()
 }
 
 /// Parse the comma-separated agent list into contenders, honoring the persona
@@ -1164,13 +1218,6 @@ fn parse_one_contender(s: &str) -> Result<Contender> {
         }
         None => Ok(Contender::plain(AgentSpec::parse(s)?)),
     }
-}
-
-/// Only fixed-form provider agents are rated; custom scratch agents aren't.
-/// A persona'd name like `claude@surgical` IS rated (per-persona is the point).
-fn is_rateable_agent(name: &str) -> bool {
-    let base = name.split('@').next().unwrap_or(name);
-    base == "claude" || base == "codex" || base.starts_with("ollama:")
 }
 
 /// Reject two contenders sharing a display name — they'd collide in verdicts,
@@ -1278,18 +1325,17 @@ fn print_event(event: RaceEvent, quiet: bool) {
     }
 }
 
-/// Write the winner's patch to disk (quietly). Returns the absolute path, or
-/// None if there's no applicable diff. Used by both human and --json modes.
-fn save_winner_patch(
-    outcome: &RaceOutcome,
+/// Write a patch string to disk (quietly). Returns the absolute path, or None
+/// if there's nothing to save. `patch` is the EFFECTIVE patch — for TDD that's
+/// the generated tests + the implementation, so a saved patch, applied by hand,
+/// reproduces the full change (tests included), not just the implementation.
+fn save_patch_text(
+    patch: Option<&str>,
     save_patch: Option<&std::path::Path>,
 ) -> Result<Option<PathBuf>> {
-    let Some(winner) = outcome.winner() else {
+    let Some(patch) = patch.filter(|p| !p.is_empty()) else {
         return Ok(None);
     };
-    if winner.patch.is_empty() {
-        return Ok(None);
-    }
     // A per-run-unique default path, so the printed "apply it with" instruction
     // can't be silently clobbered by a concurrent race writing a fixed file.
     let path = save_patch
@@ -1298,15 +1344,19 @@ fn save_winner_patch(
     if let Some(parent) = path.parent() {
         std::fs::create_dir_all(parent).ok();
     }
-    std::fs::write(&path, &winner.patch)
+    std::fs::write(&path, patch)
         .with_context(|| format!("could not save patch to {}", path.display()))?;
     // Absolute path so a relative --save-patch (resolved against CWD here)
     // isn't later re-resolved against a different directory by anyone.
     Ok(Some(path.canonicalize().unwrap_or(path)))
 }
 
-/// Print the podium, save the winning patch, and tell the user how to apply it.
-fn report(outcome: &RaceOutcome, save_patch: Option<&std::path::Path>) -> Result<Option<PathBuf>> {
+/// Print the podium, save the effective patch, and tell the user how to apply it.
+fn report(
+    outcome: &RaceOutcome,
+    save_patch: Option<&std::path::Path>,
+    effective: Option<&str>,
+) -> Result<Option<PathBuf>> {
     println!(
         "\n{} (base {})",
         paint::bold("=== VERDICT ==="),
@@ -1334,12 +1384,11 @@ fn report(outcome: &RaceOutcome, save_patch: Option<&std::path::Path>) -> Result
         println!("{medal} {agent} — {expl}");
     }
 
-    let path = save_winner_patch(outcome, save_patch)?;
+    let path = save_patch_text(effective, save_patch)?;
     match &path {
         None => println!("\nwinner produced no diff — nothing to apply"),
         Some(p) => println!(
-            "\nwinning patch ({} lines changed) saved to {}\napply it with:  git apply {}",
-            outcome.winner().map(|w| w.score.diff_lines).unwrap_or(0),
+            "\npatch saved to {}\napply it with:  git apply {}",
             p.display(),
             p.display()
         ),
@@ -1355,34 +1404,6 @@ fn report(outcome: &RaceOutcome, save_patch: Option<&std::path::Path>) -> Result
 /// file — so a concurrent race that overwrote the shared file can't make us
 /// apply someone else's patch (the verified TOCTOU).
 ///
-/// Silent by design: returns Some(agent) if a patch was applied, None if
-/// skipped (no winner / RED / empty diff). The caller prints, so this never
-/// pollutes --json stdout. A RED skip note goes to stderr here (safe in both
-/// modes) since it's advisory, not data.
-fn apply_winner(outcome: &RaceOutcome, repo: &std::path::Path) -> Result<Option<String>> {
-    let Some(winner) = outcome.winner() else {
-        return Ok(None);
-    };
-    if !winner.score.green {
-        eprintln!("--apply skipped: the winner's tests are RED — review the patch manually");
-        return Ok(None);
-    }
-    if winner.score.empty_suite {
-        // Green but nothing ran — auto-applying this would write unverified
-        // code, breaking the one promise (deterministic test-judged patches).
-        eprintln!(
-            "--apply skipped: the winner is GREEN but 0 tests ran (empty suite) — \
-             nothing was actually verified. Review the patch manually."
-        );
-        return Ok(None);
-    }
-    if winner.patch.is_empty() {
-        return Ok(None);
-    }
-    git_apply_stdin(repo, &winner.patch)?;
-    Ok(Some(winner.agent.clone()))
-}
-
 /// Feed a patch to `git apply` over stdin. Shared by --apply and the TUI.
 pub(crate) fn git_apply_stdin(repo: &std::path::Path, patch: &str) -> Result<()> {
     use std::io::Write;
@@ -1488,7 +1509,8 @@ async fn demo_race() -> Result<()> {
         test_timeout: Duration::from_secs(30),
     };
     let outcome = race_with_live_output(&repo, cfg, false, None).await?;
-    report(&outcome, None)?;
+    let effective = outcome.winner().map(|w| w.patch.clone());
+    report(&outcome, None, effective.as_deref())?;
     println!("\n(that patch came from a real git worktree that has already cleaned itself up)");
     Ok(())
 }

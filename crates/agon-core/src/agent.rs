@@ -80,6 +80,15 @@ impl AgentSpec {
             Self::Custom { name, .. } => name.clone(),
         }
     }
+
+    /// Whether results for this brain should update the persistent leaderboard.
+    /// Fixed-form providers (claude, codex, ollama) have a stable identity worth
+    /// tracking across races; a `custom:` scratch agent is throwaway. Decided by
+    /// the SPEC VARIANT, never the display name — a `custom:` agent named
+    /// "claude" must not be mistaken for the real provider and pollute its Elo.
+    pub fn is_rateable(&self) -> bool {
+        !matches!(self, Self::Custom { .. })
+    }
 }
 
 /// A persona: a strategy prompt prefix + a short label. Lets the SAME model
@@ -155,6 +164,12 @@ impl Contender {
             Some(p) => format!("{}\n\n{base_task}", p.prompt),
             None => base_task.to_string(),
         }
+    }
+
+    /// Whether this contender's results feed the persistent leaderboard —
+    /// delegates to the spec so the decision is by brain, not display name.
+    pub fn is_rateable(&self) -> bool {
+        self.spec.is_rateable()
     }
 }
 
