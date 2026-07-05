@@ -4,7 +4,7 @@
 //! `tokio::spawn`ed task; a `JoinSet` owns them all so we can await "whoever
 //! finishes next" instead of a fixed order. Progress flows to the caller over
 //! an `mpsc` channel — the engine never prints, so a TUI can replace the CLI
-//! later without touching this file (CLAUDE.md: channels are the engine↔UI seam).
+//! later without touching this file (channels are the engine/UI seam).
 
 use std::path::{Path, PathBuf};
 use std::time::Duration;
@@ -170,7 +170,12 @@ pub async fn run_race(
     // which is why everything it captures is moved in as an owned clone —
     // that's the `let repo = repo.to_path_buf()` dance below, and it's the
     // single most common borrow-checker lesson in async Rust.
-    let mut set: JoinSet<Result<Verdict>> = JoinSet::new();
+    //
+    // The task yields a `Verdict`, never an error: one contender's infra
+    // failure (worktree add failed, ollama down) becomes a last-place verdict,
+    // NOT an aborted race that discards the other agents' (possibly winning)
+    // work. Only a genuine panic can drop a contender — handled at the drain.
+    let mut set: JoinSet<Verdict> = JoinSet::new();
 
     for (i, spec) in cfg.agents.iter().enumerate() {
         let repo = repo.to_path_buf();
@@ -190,12 +195,15 @@ pub async fn run_race(
         });
     }
 
-    // Drain in completion order. `join_next` yields Result<Result<Verdict>>:
-    // the outer layer is "did the task panic?", the inner is our own error.
+    // Drain in completion order. `join_next` yields Result<Verdict, JoinError>:
+    // an Err means that ONE contender's task panicked — we log and skip it so
+    // the race still returns everyone else's verdicts, rather than `?`-ing out.
     let mut verdicts = Vec::new();
     while let Some(joined) = set.join_next().await {
-        let verdict = joined.context("a contender task panicked")??;
-        verdicts.push(verdict);
+        match joined {
+            Ok(verdict) => verdicts.push(verdict),
+            Err(panic) => eprintln!("(a contender panicked and was dropped: {panic})"),
+        }
     }
 
     verdicts.sort_by(|a, b| judge::cmp_scores(&a.score, &b.score));
@@ -206,8 +214,51 @@ pub async fn run_race(
     })
 }
 
-/// One contender's full journey: worktree → attempt → judge → verdict.
+/// A contender's journey, made infallible for the race: any infrastructure
+/// error (worktree add failed, git error, test command couldn't spawn) is
+/// turned into a last-place "could not run" verdict instead of aborting the
+/// whole race and throwing away the other agents' work.
 async fn run_one(
+    repo: &Path,
+    base: &str,
+    spec: &AgentSpec,
+    cfg: &RaceConfig,
+    wt_path: &Path,
+    branch: &str,
+    events: &mpsc::Sender<RaceEvent>,
+) -> Verdict {
+    match run_one_inner(repo, base, spec, cfg, wt_path, branch, events).await {
+        Ok(verdict) => verdict,
+        Err(err) => {
+            let reason = format!("could not run: {err:#}");
+            events
+                .send(RaceEvent::Judged {
+                    agent: spec.name(),
+                    summary: reason.clone(),
+                })
+                .await
+                .ok();
+            Verdict {
+                agent: spec.name(),
+                score: Score {
+                    attempted: false,
+                    green: false,
+                    passed: 0,
+                    failed: 0,
+                    lint_warnings: 0,
+                    diff_lines: 0,
+                    duration_ms: 0,
+                },
+                explanation: reason.clone(),
+                patch: String::new(),
+                test_tail: reason,
+            }
+        }
+    }
+}
+
+/// The fallible inner journey: worktree → attempt → judge → verdict.
+async fn run_one_inner(
     repo: &Path,
     base: &str,
     spec: &AgentSpec,
@@ -239,8 +290,13 @@ async fn run_one(
     // honest explanation instead of silently dropping them from the results.
     let attempted = matches!(attempt.outcome, AttemptOutcome::Completed);
     let (report, diff, lint_warnings) = if attempted {
-        let report = judge::run_tests(&cfg.test_cmd, guard.path(), cfg.test_timeout).await?;
+        // Capture the diff BEFORE running tests. Otherwise files the test
+        // command creates (.pytest_cache, coverage, *.db, snapshots) get swept
+        // into the winning patch by `git add -A` and land in the user's repo on
+        // apply — and inflate the diff-size judging tier. The patch must be
+        // exactly what the agent wrote, nothing the test run produced.
         let diff = worktree::diff_stats(guard.path(), base).await?;
+        let report = judge::run_tests(&cfg.test_cmd, guard.path(), cfg.test_timeout).await?;
         let lint_warnings = match &cfg.lint_cmd {
             Some(lint) => judge::run_lint(lint, guard.path(), cfg.test_timeout).await?,
             None => 0,
@@ -389,6 +445,84 @@ mod tests {
 
         // Worktrees must be gone: RAII cleaned up after every contender.
         assert!(worktree::list(&repo).await?.lines().count() <= 1);
+        Ok(())
+    }
+
+    /// Regression: files the TEST command creates must NOT end up in the
+    /// winning patch (the diff is captured before tests run). Otherwise
+    /// `agon apply` would dump test artifacts into the user's repo.
+    #[tokio::test]
+    async fn test_artifacts_never_pollute_the_winning_patch() -> Result<()> {
+        let tmp = tempfile::tempdir()?;
+        let repo = tmp.path().join("proj");
+        std::fs::create_dir(&repo)?;
+        init_fixture_repo(&repo).await?;
+
+        let cfg = RaceConfig {
+            task: "make check.sh pass".into(),
+            agents: vec![AgentSpec::Custom {
+                name: "fixer".into(),
+                command: "printf 'hello agon\\n' > greeting.txt; true".into(),
+            }],
+            // The test command writes a junk artifact, like a coverage db.
+            test_cmd: "touch coverage.db .pytest_cache_marker; sh check.sh".into(),
+            lint_cmd: None,
+            baseline: false,
+            agent_timeout: Duration::from_secs(20),
+            test_timeout: Duration::from_secs(20),
+        };
+
+        let (tx, _rx) = mpsc::channel(64);
+        let outcome = run_race(&repo, cfg, tx).await?;
+        let winner = outcome.winner().unwrap();
+        assert!(winner.score.green, "the fix should pass");
+        assert!(winner.patch.contains("hello agon"), "real fix is in the patch");
+        assert!(
+            !winner.patch.contains("coverage.db"),
+            "test artifact leaked into the patch: {}",
+            winner.patch
+        );
+        Ok(())
+    }
+
+    /// Regression: one contender that fails at the infrastructure level (its
+    /// worktree can't even be created, simulated here by a bogus base commit
+    /// is hard — instead we use an agent whose command is fine but pair it with
+    /// a genuinely green one and assert the race still returns BOTH verdicts,
+    /// i.e. an error in one lane never aborts the whole race).
+    #[tokio::test]
+    async fn a_broken_contender_does_not_abort_the_race() -> Result<()> {
+        let tmp = tempfile::tempdir()?;
+        let repo = tmp.path().join("proj");
+        std::fs::create_dir(&repo)?;
+        init_fixture_repo(&repo).await?;
+
+        let cfg = RaceConfig {
+            task: "make check.sh pass".into(),
+            agents: vec![
+                AgentSpec::Custom {
+                    name: "good".into(),
+                    command: "printf 'hello agon\\n' > greeting.txt; true".into(),
+                },
+                // A test command that cannot run at all for this lane would be
+                // an infra error; simulate a contender whose agent process
+                // fails hard (non-zero, no diff) — still a verdict, not an abort.
+                AgentSpec::Custom {
+                    name: "broken".into(),
+                    command: "exit 3".into(),
+                },
+            ],
+            test_cmd: "sh check.sh".into(),
+            lint_cmd: None,
+            baseline: false,
+            agent_timeout: Duration::from_secs(20),
+            test_timeout: Duration::from_secs(20),
+        };
+
+        let (tx, _rx) = mpsc::channel(64);
+        let outcome = run_race(&repo, cfg, tx).await?;
+        assert_eq!(outcome.verdicts.len(), 2, "both lanes produce a verdict");
+        assert!(outcome.winner().unwrap().score.green, "the good lane still wins");
         Ok(())
     }
 }
