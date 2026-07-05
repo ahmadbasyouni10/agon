@@ -2,6 +2,10 @@ pub mod agent;
 pub mod bench;
 pub mod cleanup;
 pub mod evolve;
+// Guided contributor exercises (a few functions left unimplemented on purpose).
+// Behind a feature so the default/published build ships no unimplemented code;
+// work on them with `cargo test --features exercises`.
+#[cfg(feature = "exercises")]
 pub mod exercises;
 pub mod feedback;
 pub mod judge;

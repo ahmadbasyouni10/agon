@@ -9,6 +9,11 @@ homepage.workspace = true
 keywords.workspace = true
 categories.workspace = true
 
+[features]
+# Guided learning exercises with intentionally-unimplemented functions; kept
+# out of the default build so the published crate ships no `todo!()`.
+exercises = []
+
 [dependencies]
 anyhow = "1.0.102"
 libc = "0.2.186"
