@@ -404,9 +404,16 @@ async fn clean_command(repo: &std::path::Path) -> Result<()> {
         }
     }
 
-    // Reconcile the current repo's git worktree metadata if it's a repo.
-    if worktree::prune(repo).await.is_ok() {
-        // (best-effort; a non-repo just no-ops)
+    // Reconcile the current repo's git worktree metadata — but only if it IS a
+    // repo, so a non-repo directory doesn't leak a raw git "fatal:" message.
+    let is_repo = std::process::Command::new("git")
+        .current_dir(repo)
+        .args(["rev-parse", "--is-inside-work-tree"])
+        .output()
+        .map(|o| o.status.success())
+        .unwrap_or(false);
+    if is_repo {
+        worktree::prune(repo).await.ok();
     }
 
     println!(
