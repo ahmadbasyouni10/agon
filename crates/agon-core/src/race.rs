@@ -7,11 +7,28 @@
 //! later without touching this file (channels are the engine/UI seam).
 
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 use std::time::Duration;
 
 use anyhow::{Context, Result};
-use tokio::sync::mpsc;
+use tokio::sync::{mpsc, Semaphore};
 use tokio::task::JoinSet;
+
+/// Cap on contenders running at once. Each contender runs a full agent + test
+/// build, so N unbounded on a laptop can exhaust RAM. Defaults to the CPU count
+/// (overridable with `AGON_JOBS`), which keeps a 2-agent race fully parallel
+/// while stopping an 8-agent race or a bench gauntlet from melting the machine.
+fn max_parallel() -> usize {
+    std::env::var("AGON_JOBS")
+        .ok()
+        .and_then(|v| v.parse::<usize>().ok())
+        .unwrap_or_else(|| {
+            std::thread::available_parallelism()
+                .map(|n| n.get())
+                .unwrap_or(4)
+        })
+        .max(1)
+}
 
 use crate::agent::{self, AttemptOutcome, Contender};
 use crate::judge::{self, Score};
@@ -189,6 +206,8 @@ pub async fn run_race_from_base(
     // NOT an aborted race that discards the other agents' (possibly winning)
     // work. Only a genuine panic can drop a contender — handled at the drain.
     let mut set: JoinSet<Verdict> = JoinSet::new();
+    // A semaphore caps how many contenders run at once (see max_parallel).
+    let permits = Arc::new(Semaphore::new(max_parallel()));
 
     for (i, contender) in cfg.agents.iter().enumerate() {
         let repo = repo.to_path_buf();
@@ -196,10 +215,15 @@ pub async fn run_race_from_base(
         let contender = contender.clone();
         let cfg = cfg.clone();
         let events = events.clone();
+        let permits = permits.clone();
         let wt_path = runs_root.join(format!("{run_id}-agent-{i}"));
         let branch = format!("agon/run-{run_id}/agent-{i}");
 
         set.spawn(async move {
+            // Hold a permit for this contender's whole run; excess contenders
+            // queue here instead of all building at once. The semaphore lives
+            // as long as the race, so acquire never fails.
+            let _permit = permits.acquire_owned().await.expect("semaphore open");
             events
                 .send(RaceEvent::Started {
                     agent: contender.name(),
