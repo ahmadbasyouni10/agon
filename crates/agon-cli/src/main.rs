@@ -173,6 +173,24 @@ enum Cmd {
         #[arg(long)]
         reset: bool,
     },
+    /// Benchmark your agents on a gauntlet of tasks — which model wins on THIS
+    /// repo. Reads one task per line from a file; updates the leaderboard.
+    Bench {
+        /// File of tasks, one per line (blank lines and #comments ignored).
+        #[arg(long)]
+        tasks: PathBuf,
+        #[arg(long, default_value = ".")]
+        repo: PathBuf,
+        /// Agents to benchmark (defaults to your configured/claude+qwen).
+        #[arg(long)]
+        agents: Option<String>,
+        /// Test command (config or auto-detected).
+        #[arg(long)]
+        test_cmd: Option<String>,
+        /// Machine-readable JSON on stdout.
+        #[arg(long)]
+        json: bool,
+    },
     /// Sweep leftover worktrees and old saved patches (e.g. after a crash).
     Clean {
         /// Repo whose stale git worktree entries to prune (default: current).
@@ -344,6 +362,15 @@ async fn main() -> Result<()> {
                     print_leaderboard(&board);
                 }
             }
+        }
+        Cmd::Bench {
+            tasks,
+            repo,
+            agents,
+            test_cmd,
+            json,
+        } => {
+            bench_command(tasks, repo, agents, test_cmd, json).await?;
         }
         Cmd::Clean { repo } => clean_command(&repo).await?,
         Cmd::Doctor => doctor_command().await?,
@@ -760,6 +787,83 @@ async fn tdd_command(
         },
     )
     .await
+}
+
+/// `agon bench` — race a gauntlet of tasks across the agents and report which
+/// wins on THIS repo. Each task's result also feeds the per-repo leaderboard.
+async fn bench_command(
+    tasks_file: PathBuf,
+    repo: PathBuf,
+    agents: Option<String>,
+    test_cmd: Option<String>,
+    json: bool,
+) -> Result<()> {
+    let repo = repo.canonicalize().context("repo path does not exist")?;
+    preflight_repo(&repo)?;
+    let r = config::resolve(&repo, agents, test_cmd, None, None, Some(1))?;
+    let contenders = parse_contenders(&r.agents)?;
+    ensure_unique_agent_names(&contenders)?;
+
+    let text = std::fs::read_to_string(&tasks_file)
+        .with_context(|| format!("could not read tasks file {}", tasks_file.display()))?;
+    let tasks: Vec<String> = text
+        .lines()
+        .map(str::trim)
+        .filter(|l| !l.is_empty() && !l.starts_with('#'))
+        .map(String::from)
+        .collect();
+    anyhow::ensure!(!tasks.is_empty(), "no tasks in {}", tasks_file.display());
+
+    let mut outcomes = Vec::new();
+    for (i, task) in tasks.iter().enumerate() {
+        if !json {
+            eprintln!("[{}/{}] {task}", i + 1, tasks.len());
+        }
+        let cfg = RaceConfig {
+            task: task.clone(),
+            agents: contenders.clone(),
+            test_cmd: r.test_cmd.clone(),
+            lint_cmd: r.lint_cmd.clone(),
+            baseline: false,
+            agent_timeout: Duration::from_secs(r.timeout_secs),
+            test_timeout: Duration::from_secs(r.timeout_secs),
+        };
+        let outcome = race_silent(&repo, cfg).await?;
+        // Each bench task is a rated race on this repo.
+        if let Err(err) = record_ratings(&repo, &outcome) {
+            eprintln!("(ratings not updated: {err:#})");
+        }
+        outcomes.push(outcome);
+    }
+
+    let report = agon_core::bench::tally(&outcomes);
+    if json {
+        println!("{}", serde_json::to_string_pretty(&report)?);
+        return Ok(());
+    }
+    println!(
+        "\n=== BENCH: {} task(s) on {} ===",
+        report.tasks_run,
+        repo.display()
+    );
+    println!("{:<28}{:>8}{:>8}", "agent", "wins", "green");
+    for t in &report.tallies {
+        println!(
+            "{:<28}{:>6}/{}{:>6}/{}",
+            t.agent, t.wins, report.tasks_run, t.greens, report.tasks_run
+        );
+    }
+    Ok(())
+}
+
+/// Run one race with NO progress output, returning just the outcome (for the
+/// bench gauntlet, which prints its own per-task line and a final report).
+async fn race_silent(repo: &std::path::Path, cfg: RaceConfig) -> Result<RaceOutcome> {
+    let (tx, mut rx) = mpsc::channel::<RaceEvent>(64);
+    let repo = repo.to_path_buf();
+    let handle = tokio::spawn(async move { race::run_race(&repo, cfg, tx).await });
+    while rx.recv().await.is_some() {} // drain events silently
+    handle.await.context("bench race panicked")?
 }
 
 /// `agon verify` — red-team mode. Agents race to write a test that breaks the

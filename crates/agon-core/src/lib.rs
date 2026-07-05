@@ -1,4 +1,5 @@
 pub mod agent;
+pub mod bench;
 pub mod cleanup;
 pub mod evolve;
 pub mod exercises;
