@@ -112,6 +112,29 @@ enum Cmd {
         #[arg(long)]
         json: bool,
     },
+    /// Greenfield: an agent writes acceptance tests first, then agents race to
+    /// pass them. For "build me X" tasks that have no tests yet.
+    Tdd {
+        /// What to build, in plain English (quote it).
+        task: String,
+        #[arg(long, default_value = ".")]
+        repo: PathBuf,
+        /// Agents to race (defaults to your configured/claude+qwen).
+        #[arg(long)]
+        agents: Option<String>,
+        /// Test command that will run the generated tests (config or detected).
+        #[arg(long)]
+        test_cmd: Option<String>,
+        /// Agent that authors the tests (default: claude, else the first agent).
+        #[arg(long)]
+        author: Option<String>,
+        /// Apply the tests + winning implementation if GREEN.
+        #[arg(long)]
+        apply: bool,
+        /// Machine-readable JSON on stdout.
+        #[arg(long)]
+        json: bool,
+    },
     /// Detect this repo's test/lint commands and write a starter .agon.toml.
     Init {
         #[arg(long, default_value = ".")]
@@ -225,6 +248,8 @@ async fn main() -> Result<()> {
                     auto_apply_green: r.auto_apply_green,
                     save_patch,
                     synthesize,
+                    base: None,
+                    prefix_patch: None,
                 },
             )
             .await?;
@@ -239,6 +264,17 @@ async fn main() -> Result<()> {
             json,
         } => {
             fix_command(hint, repo, agents, test_cmd, rounds, apply, json).await?;
+        }
+        Cmd::Tdd {
+            task,
+            repo,
+            agents,
+            test_cmd,
+            author,
+            apply,
+            json,
+        } => {
+            tdd_command(task, repo, agents, test_cmd, author, apply, json).await?;
         }
         Cmd::Init { repo, force } => {
             let repo = repo.canonicalize().context("repo path does not exist")?;
@@ -302,6 +338,11 @@ struct HeadlessOpts {
     auto_apply_green: bool,
     save_patch: Option<PathBuf>,
     synthesize: bool,
+    /// Race from this commit instead of HEAD (TDD mode: HEAD + generated tests).
+    base: Option<String>,
+    /// A patch (the generated tests) applied BEFORE the winner's patch on apply,
+    /// so `agon tdd --apply` writes both the tests and the implementation.
+    prefix_patch: Option<String>,
 }
 
 /// Pick the agent that does the synthesis: prefer claude (strongest merger),
@@ -328,8 +369,13 @@ async fn run_headless(repo: &std::path::Path, cfg: RaceConfig, opts: HeadlessOpt
     };
 
     // One round vs many: same event stream, both collapse to the best outcome.
-    let (mut best_outcome, rounds_run, stop_reason) = if opts.rounds <= 1 {
-        (race_with_live_output(repo, cfg, opts.json).await?, 1, None)
+    // A base override (TDD) forces a single round — evolve always races HEAD.
+    let (mut best_outcome, rounds_run, stop_reason) = if opts.rounds <= 1 || opts.base.is_some() {
+        (
+            race_with_live_output(repo, cfg, opts.json, opts.base.as_deref()).await?,
+            1,
+            None,
+        )
     } else {
         let (o, n, why) = evolve_with_live_output(repo, cfg, opts.rounds, opts.json).await?;
         (o, n, Some(why))
@@ -372,6 +418,16 @@ async fn run_headless(repo: &std::path::Path, cfg: RaceConfig, opts: HeadlessOpt
         report(&best_outcome, opts.save_patch.as_deref())?
     };
     let applied = if opts.apply || opts.auto_apply_green {
+        // TDD: apply the generated tests first, then the winning implementation.
+        if let Some(prefix) = &opts.prefix_patch {
+            let winner_ok = best_outcome
+                .winner()
+                .map(|w| w.score.green && !w.score.empty_suite)
+                .unwrap_or(false);
+            if winner_ok {
+                git_apply_stdin(repo, prefix).context("failed to apply the generated tests")?;
+            }
+        }
         let who = apply_winner(&best_outcome, repo)?;
         if let Some(agent) = &who {
             if opts.json {
@@ -601,6 +657,80 @@ async fn fix_command(
             auto_apply_green: r.auto_apply_green,
             save_patch: None,
             synthesize: false,
+            base: None,
+            prefix_patch: None,
+        },
+    )
+    .await
+}
+
+/// `agon tdd` — greenfield mode. An author agent writes acceptance tests, then
+/// agents race (from HEAD+tests) to pass them. Apply writes tests + winner.
+#[allow(clippy::too_many_arguments)]
+async fn tdd_command(
+    task: String,
+    repo: PathBuf,
+    agents: Option<String>,
+    test_cmd: Option<String>,
+    author: Option<String>,
+    apply: bool,
+    json: bool,
+) -> Result<()> {
+    let repo = repo.canonicalize().context("repo path does not exist")?;
+    preflight_repo(&repo)?;
+    let r = config::resolve(&repo, agents, test_cmd, None, None, Some(1))?;
+    let racers = parse_contenders(&r.agents)?;
+    ensure_unique_agent_names(&racers)?;
+
+    // The author writes the tests. Default: claude if present, else the first
+    // racer's brain (a strong model matters most here).
+    let author_spec = match author {
+        Some(a) => AgentSpec::parse(&a)?,
+        None => pick_synthesizer(&racers)
+            .map(|c| c.spec)
+            .context("no agents configured to author tests")?,
+    };
+
+    if !json {
+        eprintln!("✍️  {} is writing acceptance tests…", author_spec.name());
+    }
+    let scaffold = agon_core::tdd::author_tests(
+        &repo,
+        &author_spec,
+        &task,
+        &r.test_cmd,
+        Duration::from_secs(r.timeout_secs),
+    )
+    .await?;
+    if !json {
+        eprintln!(
+            "   wrote {} lines of tests — now racing to pass them\n",
+            scaffold.tests_lines
+        );
+    }
+
+    let cfg = RaceConfig {
+        task: format!("Implement this so the acceptance tests pass:\n\n{task}"),
+        agents: racers,
+        test_cmd: r.test_cmd,
+        lint_cmd: r.lint_cmd,
+        baseline: true,
+        agent_timeout: Duration::from_secs(r.timeout_secs),
+        test_timeout: Duration::from_secs(r.timeout_secs),
+    };
+    run_headless(
+        &repo,
+        cfg,
+        HeadlessOpts {
+            task,
+            rounds: 1,
+            json,
+            apply,
+            auto_apply_green: false,
+            save_patch: None,
+            synthesize: false,
+            base: Some(scaffold.tests_base),
+            prefix_patch: Some(scaffold.tests_patch),
         },
     )
     .await
@@ -649,6 +779,7 @@ async fn race_with_live_output(
     repo: &std::path::Path,
     cfg: RaceConfig,
     quiet: bool,
+    base: Option<&str>,
 ) -> Result<RaceOutcome> {
     if !quiet {
         println!(
@@ -659,7 +790,13 @@ async fn race_with_live_output(
     }
     let (tx, mut rx) = mpsc::channel::<RaceEvent>(64);
     let repo = repo.to_path_buf();
-    let race_task = tokio::spawn(async move { race::run_race(&repo, cfg, tx).await });
+    let base = base.map(str::to_string);
+    let race_task = tokio::spawn(async move {
+        match base {
+            Some(b) => race::run_race_from_base(&repo, &b, cfg, tx).await,
+            None => race::run_race(&repo, cfg, tx).await,
+        }
+    });
 
     // This loop ends when the race finishes, because run_race drops every
     // sender clone at that point and `recv()` then returns None. No flags,
@@ -1088,7 +1225,7 @@ async fn demo_race() -> Result<()> {
         agent_timeout: Duration::from_secs(30),
         test_timeout: Duration::from_secs(30),
     };
-    let outcome = race_with_live_output(&repo, cfg, false).await?;
+    let outcome = race_with_live_output(&repo, cfg, false, None).await?;
     report(&outcome, None)?;
     println!("\n(that patch came from a real git worktree that has already cleaned itself up)");
     Ok(())

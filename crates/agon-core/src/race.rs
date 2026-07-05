@@ -119,8 +119,21 @@ pub async fn run_race(
     cfg: RaceConfig,
     events: mpsc::Sender<RaceEvent>,
 ) -> Result<RaceOutcome> {
-    // Pin the starting line: every agent branches from this exact commit.
+    // Pin the starting line to the repo's current commit.
     let base = worktree::head_sha(repo).await?;
+    run_race_from_base(repo, &base, cfg, events).await
+}
+
+/// Race every agent from an EXPLICIT base commit — used by TDD mode, where the
+/// base is HEAD plus auto-generated acceptance tests, not HEAD itself.
+pub async fn run_race_from_base(
+    repo: &Path,
+    base: &str,
+    cfg: RaceConfig,
+    events: mpsc::Sender<RaceEvent>,
+) -> Result<RaceOutcome> {
+    // Own the base; the rest of the function threads it as a String.
+    let base = base.to_string();
 
     // Recover bookkeeping from any previous crashed run before adding more.
     worktree::prune(repo).await?;
