@@ -75,12 +75,38 @@ pub fn parse_file_blocks(reply: &str) -> Result<Vec<FileBlock>> {
 }
 
 /// Write the blocks into `workdir`, creating parent directories as needed.
+///
+/// `validate_relative` already rejects `..`/absolute paths as STRINGS, but a
+/// pre-existing symlink inside the worktree (`link -> /etc`, then a block for
+/// `link/passwd`) would resolve outside the worktree at write time. So we also
+/// enforce containment against the REAL filesystem: canonicalize the parent
+/// after creating it and confirm it's still under the worktree, and never
+/// clobber a path whose final component is itself a symlink.
 pub fn apply_file_blocks(workdir: &Path, blocks: &[FileBlock]) -> Result<()> {
+    let root = workdir
+        .canonicalize()
+        .with_context(|| format!("worktree {} does not exist", workdir.display()))?;
     for block in blocks {
-        let target = workdir.join(&block.path);
+        let target = root.join(&block.path);
         if let Some(parent) = target.parent() {
             std::fs::create_dir_all(parent)
                 .with_context(|| format!("could not create {}", parent.display()))?;
+            let real_parent = parent
+                .canonicalize()
+                .with_context(|| format!("could not resolve {}", parent.display()))?;
+            if !real_parent.starts_with(&root) {
+                bail!(
+                    "refusing write that resolves outside the worktree via a symlink: {}",
+                    block.path.display()
+                );
+            }
+        }
+        // Refuse to write THROUGH a symlink at the final component too (it
+        // could point anywhere even if its parent dir is contained).
+        if let Ok(meta) = std::fs::symlink_metadata(&target) {
+            if meta.file_type().is_symlink() {
+                bail!("refusing to overwrite a symlink: {}", block.path.display());
+            }
         }
         std::fs::write(&target, &block.contents)
             .with_context(|| format!("could not write {}", target.display()))?;
@@ -163,5 +189,25 @@ Hope that helps!"#;
         apply_file_blocks(tmp.path(), &blocks).unwrap();
         let read = std::fs::read_to_string(tmp.path().join("deep/dir/file.txt")).unwrap();
         assert_eq!(read, "written\n");
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn refuses_to_escape_via_a_symlink() {
+        // Worktree contains `link -> outside`. A block for `link/pwned` must
+        // NOT write into the outside dir (string validation can't catch this).
+        let tmp = tempfile::tempdir().unwrap();
+        let work = tmp.path().join("work");
+        let outside = tmp.path().join("outside");
+        std::fs::create_dir_all(&work).unwrap();
+        std::fs::create_dir_all(&outside).unwrap();
+        std::os::unix::fs::symlink(&outside, work.join("link")).unwrap();
+
+        let blocks = vec![FileBlock {
+            path: PathBuf::from("link/pwned.txt"),
+            contents: "escaped\n".into(),
+        }];
+        assert!(apply_file_blocks(&work, &blocks).is_err());
+        assert!(!outside.join("pwned.txt").exists(), "must not have escaped");
     }
 }

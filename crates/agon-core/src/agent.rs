@@ -23,8 +23,10 @@ use tokio::process::Command;
 
 use crate::patch;
 
-/// Environment variables that must never reach a spawned agent.
-const SCRUBBED_ENV: &[&str] = &["ANTHROPIC_API_KEY", "OPENAI_API_KEY"];
+/// Environment variables that must never reach a spawned agent OR any command
+/// run inside its worktree (tests, lint) — because those execute code the
+/// agent just wrote. `pub(crate)` so the judge scrubs the same list.
+pub(crate) const SCRUBBED_ENV: &[&str] = &["ANTHROPIC_API_KEY", "OPENAI_API_KEY"];
 
 /// Which brain drives a competitor.
 #[derive(Debug, Clone, PartialEq)]
@@ -164,8 +166,11 @@ async fn run_cli(
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
-        // If our future is dropped (timeout, ctrl-c, panic), Tokio kills the
-        // child instead of leaking a live `claude` process that keeps billing.
+        // Own process group, so a timeout can SIGKILL the WHOLE tree — a
+        // `claude` CLI forks its own children, and kill_on_drop only reaps
+        // the direct `sh`. Without this, a timed-out agent leaks a live
+        // subprocess that keeps billing (the exact footgun we guard against).
+        .process_group(0)
         .kill_on_drop(true);
     for var in SCRUBBED_ENV {
         cmd.env_remove(var);
@@ -174,12 +179,17 @@ async fn run_cli(
     let child = cmd
         .spawn()
         .with_context(|| format!("could not spawn agent command: {command}"))?;
+    // Capture the group id (== the leader's pid) BEFORE wait_with_output
+    // consumes the child, so the timeout branch can reap grandchildren.
+    let pgid = child.id();
 
-    // `timeout` wraps the wait-future. If the budget expires, the future is
-    // dropped -> the child is dropped -> kill_on_drop terminates it. That is
-    // the whole timeout mechanism; no manual kill bookkeeping.
     match tokio::time::timeout(timeout, child.wait_with_output()).await {
-        Err(_elapsed) => Ok((AttemptOutcome::TimedOut, String::new())),
+        Err(_elapsed) => {
+            if let Some(pgid) = pgid {
+                kill_process_group(pgid);
+            }
+            Ok((AttemptOutcome::TimedOut, String::new()))
+        }
         Ok(output) => {
             let output = output.context("failed waiting for the agent process")?;
             let mut combined = String::from_utf8_lossy(&output.stdout).into_owned();
@@ -268,6 +278,17 @@ pub(crate) fn tail_of(s: &str, max: usize) -> String {
         start += 1;
     }
     s[start..].trim_end().to_string()
+}
+
+/// SIGKILL an entire process group (children spawned with `process_group(0)`
+/// become their own group leader, so their pid == their pgid). Best-effort:
+/// if the group is already gone, `killpg` fails harmlessly.
+pub(crate) fn kill_process_group(pgid: u32) {
+    // SAFETY: killpg is a plain libc call with no memory effects; the worst a
+    // stale/recycled pgid can do is fail with ESRCH, which we ignore.
+    unsafe {
+        libc::killpg(pgid as libc::pid_t, libc::SIGKILL);
+    }
 }
 
 /// Quote a string for `sh -c` (single-quote wrapping, POSIX style).

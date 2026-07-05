@@ -17,12 +17,12 @@
 //! and the race itself runs on other tasks, so nothing important stalls.
 
 use std::collections::BTreeMap;
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::time::{Duration, Instant};
 
 use agon_core::evolve::{self, EvolveConfig};
 use agon_core::race::{self, RaceConfig, RaceEvent, RaceOutcome};
-use anyhow::{Context, Result};
+use anyhow::Result;
 use crossterm::event::{self, Event, KeyCode, KeyEventKind};
 use ratatui::layout::{Constraint, Direction, Layout};
 use ratatui::style::{Color, Modifier, Style};
@@ -260,30 +260,11 @@ fn handle_key(app: &mut App, code: KeyCode, repo: &Path) -> Result<Flow> {
     Ok(Flow::Continue)
 }
 
-/// Write the patch to a temp file and `git apply` it in the user's repo.
+/// Apply the selected contender's in-memory patch via `git apply -` (stdin) —
+/// no shared temp file, so nothing else can swap the bytes underneath us.
 fn apply_patch(repo: &Path, patch: &str) -> Result<()> {
     anyhow::ensure!(!patch.is_empty(), "this contender changed no files");
-    let path = patch_tmp_path()?;
-    std::fs::write(&path, patch).context("could not write patch file")?;
-    let out = std::process::Command::new("git")
-        .current_dir(repo)
-        .arg("apply")
-        .arg(&path)
-        .output()
-        .context("could not run git apply")?;
-    anyhow::ensure!(
-        out.status.success(),
-        "git apply failed: {}",
-        String::from_utf8_lossy(&out.stderr).trim()
-    );
-    Ok(())
-}
-
-fn patch_tmp_path() -> Result<PathBuf> {
-    let home = std::env::var("HOME").context("HOME is not set")?;
-    let dir = PathBuf::from(home).join(".agon");
-    std::fs::create_dir_all(&dir).ok();
-    Ok(dir.join("tui-selected.patch"))
+    crate::git_apply_stdin(repo, patch)
 }
 
 // ---------------------------------------------------------------- rendering

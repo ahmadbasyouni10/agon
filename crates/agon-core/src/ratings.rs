@@ -59,12 +59,18 @@ impl Store {
             .with_context(|| format!("corrupt ratings file {}", path.display()))
     }
 
+    /// Write atomically: serialize to a temp file in the same directory, then
+    /// `rename` it over the target. Rename is atomic on the same filesystem, so
+    /// a concurrent reader (or a crash mid-write) never sees a half-written or
+    /// truncated ratings file — it sees either the old file or the new one.
     pub fn save(&self, path: &Path) -> Result<()> {
         if let Some(parent) = path.parent() {
             std::fs::create_dir_all(parent).ok();
         }
         let text = serde_json::to_string_pretty(self).context("could not serialize ratings")?;
-        std::fs::write(path, text).with_context(|| format!("could not write {}", path.display()))
+        let tmp = path.with_extension(format!("tmp.{}", std::process::id()));
+        std::fs::write(&tmp, text).with_context(|| format!("could not write {}", tmp.display()))?;
+        std::fs::rename(&tmp, path).with_context(|| format!("could not replace {}", path.display()))
     }
 
     /// Record one race: `ranked` is agent names, WINNER FIRST.

@@ -32,10 +32,19 @@ pub struct FileConfig {
 }
 
 impl FileConfig {
-    fn load(path: &Path) -> Result<Self> {
-        let text = std::fs::read_to_string(path)
-            .with_context(|| format!("could not read {}", path.display()))?;
-        toml::from_str(&text).with_context(|| format!("invalid TOML in {}", path.display()))
+    /// Load a config layer. A MISSING file is `Ok(None)` (that layer just
+    /// doesn't exist); a file that's present but unparseable is `Err` — a typo
+    /// in your config should fail loudly, not be silently ignored and run with
+    /// surprise defaults (a verified footgun).
+    fn load(path: &Path) -> Result<Option<Self>> {
+        let text = match std::fs::read_to_string(path) {
+            Ok(text) => text,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+            Err(e) => return Err(e).with_context(|| format!("could not read {}", path.display())),
+        };
+        toml::from_str(&text)
+            .map(Some)
+            .with_context(|| format!("invalid TOML in {}", path.display()))
     }
 
     /// Overlay `other` on top of `self`: any field `other` sets, wins.
@@ -63,6 +72,8 @@ pub struct Resolved {
 }
 
 /// Merge all layers. `flag_*` params are the CLI flags (None = not passed).
+/// Errors only if a config file exists but is malformed — a missing file is
+/// fine (that layer is simply absent).
 pub fn resolve(
     repo: &Path,
     flag_agents: Option<String>,
@@ -70,14 +81,12 @@ pub fn resolve(
     flag_lint_cmd: Option<String>,
     flag_timeout: Option<u64>,
     flag_rounds: Option<u32>,
-) -> Resolved {
-    // Missing/broken files are treated as empty layers: a typo in a config
-    // file shouldn't brick the tool, and resolve() prints nothing — the
-    // caller can warn if it wants to.
-    let global = global_config_path()
-        .and_then(|p| FileConfig::load(&p).ok())
-        .unwrap_or_default();
-    let repo_cfg = FileConfig::load(&repo.join(".agon.toml")).unwrap_or_default();
+) -> Result<Resolved> {
+    let global = match global_config_path() {
+        Some(p) => FileConfig::load(&p)?.unwrap_or_default(),
+        None => FileConfig::default(),
+    };
+    let repo_cfg = FileConfig::load(&repo.join(".agon.toml"))?.unwrap_or_default();
     let flags = FileConfig {
         agents: flag_agents,
         test_cmd: flag_test_cmd,
@@ -88,14 +97,27 @@ pub fn resolve(
     };
     let merged = global.or(repo_cfg).or(flags);
 
-    Resolved {
+    // Validate the apply vocabulary instead of silently defaulting a typo to
+    // "never" (e.g. apply = "always" would have quietly disabled auto-apply).
+    let auto_apply_green = match merged.apply.as_deref() {
+        Some("green-only") => true,
+        None | Some("never") => false,
+        Some(other) => {
+            eprintln!(
+                "warning: unrecognized apply = {other:?} (expected \"never\" or \"green-only\"); auto-apply off"
+            );
+            false
+        }
+    };
+
+    Ok(Resolved {
         agents: merged.agents.unwrap_or_else(|| DEFAULT_AGENTS.into()),
         test_cmd: merged.test_cmd.unwrap_or_else(|| DEFAULT_TEST_CMD.into()),
         lint_cmd: merged.lint_cmd,
         timeout_secs: merged.timeout_secs.unwrap_or(DEFAULT_TIMEOUT_SECS),
         rounds: merged.rounds.unwrap_or(DEFAULT_ROUNDS),
-        auto_apply_green: merged.apply.as_deref() == Some("green-only"),
-    }
+        auto_apply_green,
+    })
 }
 
 fn global_config_path() -> Option<PathBuf> {
@@ -169,11 +191,18 @@ mod tests {
         .unwrap();
 
         // Flag set → flag wins; flag unset → repo file wins; nothing → default.
-        let r = resolve(tmp.path(), None, Some("pytest -q".into()), None, None, None);
+        let r = resolve(tmp.path(), None, Some("pytest -q".into()), None, None, None).unwrap();
         assert_eq!(r.test_cmd, "pytest -q"); // flag beat the file
         assert_eq!(r.rounds, 5); // file beat the default
         assert_eq!(r.agents, DEFAULT_AGENTS); // default
         assert_eq!(r.timeout_secs, DEFAULT_TIMEOUT_SECS);
+    }
+
+    #[test]
+    fn malformed_config_errors_instead_of_silently_defaulting() {
+        let tmp = tempfile::tempdir().unwrap();
+        std::fs::write(tmp.path().join(".agon.toml"), "test_cmd = \"unterminated").unwrap();
+        assert!(resolve(tmp.path(), None, None, None, None, None).is_err());
     }
 
     #[test]

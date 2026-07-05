@@ -29,29 +29,48 @@ pub struct TestReport {
     pub duration: Duration,
 }
 
-/// Run `test_cmd` (a shell command, e.g. `cargo test` or `sh check.sh`) inside
-/// `workdir` with a hard timeout.
-pub async fn run_tests(test_cmd: &str, workdir: &Path, timeout: Duration) -> Result<TestReport> {
-    let started = std::time::Instant::now();
-    let child = Command::new("sh")
-        .args(["-c", test_cmd])
+/// Build a `sh -c <cmd>` command that runs agent-authored code safely: keys
+/// scrubbed (the test/build code is untrusted — same rule as spawning the
+/// agent itself), its own process group so a timeout kills the whole tree,
+/// no stdin, piped output, kill-on-drop.
+fn sandboxed_sh(cmd: &str, workdir: &Path) -> Command {
+    let mut command = Command::new("sh");
+    command
+        .args(["-c", cmd])
         .current_dir(workdir)
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
-        .kill_on_drop(true)
+        .process_group(0)
+        .kill_on_drop(true);
+    for var in crate::agent::SCRUBBED_ENV {
+        command.env_remove(var);
+    }
+    command
+}
+
+/// Run `test_cmd` (a shell command, e.g. `cargo test` or `sh check.sh`) inside
+/// `workdir` with a hard timeout.
+pub async fn run_tests(test_cmd: &str, workdir: &Path, timeout: Duration) -> Result<TestReport> {
+    let started = std::time::Instant::now();
+    let child = sandboxed_sh(test_cmd, workdir)
         .spawn()
         .with_context(|| format!("could not spawn test command: {test_cmd}"))?;
+    let pgid = child.id();
 
     let output = match tokio::time::timeout(timeout, child.wait_with_output()).await {
-        // A test suite that never finishes is a failing test suite.
+        // A test suite that never finishes is a failing test suite. Reap the
+        // whole group first — a hung `cargo test` leaves a live test binary.
         Err(_elapsed) => {
+            if let Some(pgid) = pgid {
+                crate::agent::kill_process_group(pgid);
+            }
             return Ok(TestReport {
                 exit_ok: false,
                 counts: None,
                 tail: format!("test command timed out after {timeout:?}"),
                 duration: started.elapsed(),
-            })
+            });
         }
         Ok(output) => output.context("failed waiting for the test command")?,
     };
@@ -111,18 +130,18 @@ fn labeled_count(s: &str, label: &str) -> Option<u32> {
 /// reported as u32::MAX warnings — a contender whose lint step exploded
 /// should rank below one that linted clean, not tie with it.
 pub async fn run_lint(lint_cmd: &str, workdir: &Path, timeout: Duration) -> Result<u32> {
-    let child = Command::new("sh")
-        .args(["-c", lint_cmd])
-        .current_dir(workdir)
-        .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .kill_on_drop(true)
+    let child = sandboxed_sh(lint_cmd, workdir)
         .spawn()
         .with_context(|| format!("could not spawn lint command: {lint_cmd}"))?;
+    let pgid = child.id();
 
     let output = match tokio::time::timeout(timeout, child.wait_with_output()).await {
-        Err(_elapsed) => return Ok(u32::MAX),
+        Err(_elapsed) => {
+            if let Some(pgid) = pgid {
+                crate::agent::kill_process_group(pgid);
+            }
+            return Ok(u32::MAX);
+        }
         Ok(output) => output.context("failed waiting for the lint command")?,
     };
     let mut combined = String::from_utf8_lossy(&output.stdout).into_owned();
@@ -388,6 +407,45 @@ test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; fini
             .unwrap();
         assert!(!bad.exit_ok);
         assert!(bad.tail.contains("boom"));
+    }
+
+    #[tokio::test]
+    async fn api_keys_never_reach_the_test_command() {
+        // The test command runs code the agent wrote — it must not see keys.
+        std::env::set_var("ANTHROPIC_API_KEY", "sk-must-not-leak");
+        let tmp = tempfile::tempdir().unwrap();
+        let report = run_tests(
+            "printenv ANTHROPIC_API_KEY > leaked.txt; true",
+            tmp.path(),
+            Duration::from_secs(5),
+        )
+        .await
+        .unwrap();
+        assert!(report.exit_ok);
+        let leaked = std::fs::read_to_string(tmp.path().join("leaked.txt")).unwrap_or_default();
+        assert!(leaked.trim().is_empty(), "API key leaked into the test env");
+        std::env::remove_var("ANTHROPIC_API_KEY");
+    }
+
+    #[tokio::test]
+    #[cfg(unix)]
+    async fn timeout_reaps_grandchildren_not_just_the_shell() {
+        // A compound command whose real work is a grandchild `sleep`. If the
+        // timeout only killed the `sh`, the sleep would outlive it.
+        let tmp = tempfile::tempdir().unwrap();
+        let marker = tmp.path().join("MARKER_pgroup_reap");
+        let marks = marker.display().to_string();
+        // sleep 30 then touch a marker; if reaping works, the marker never appears.
+        let cmd = format!("sh -c 'sleep 30; touch {marks}'");
+        let _ = run_tests(&cmd, tmp.path(), Duration::from_millis(300))
+            .await
+            .unwrap();
+        // Give a killed-but-not-reaped grandchild generous time to misbehave.
+        tokio::time::sleep(Duration::from_millis(600)).await;
+        assert!(
+            !marker.exists(),
+            "grandchild survived the timeout and touched the marker"
+        );
     }
 
     #[tokio::test]

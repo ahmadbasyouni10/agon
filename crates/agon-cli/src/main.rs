@@ -74,8 +74,9 @@ enum Cmd {
         #[arg(long)]
         json: bool,
         /// Full-screen cockpit: watch the race live, then scroll contenders,
-        /// read their diffs, and apply whichever one YOU pick.
-        #[arg(long, conflicts_with = "json")]
+        /// read their diffs, and apply whichever one YOU pick. Apply/save are
+        /// interactive here, so they can't be combined with --apply/--save-patch.
+        #[arg(long, conflicts_with_all = ["json", "apply", "save_patch"])]
         tui: bool,
     },
     /// Detect this repo's test/lint commands and write a starter .agon.toml.
@@ -115,12 +116,17 @@ async fn main() -> Result<()> {
         } => {
             let repo = repo.canonicalize().context("repo path does not exist")?;
             // Layered settings: flags > .agon.toml > global config > defaults.
-            let r = config::resolve(&repo, agents, test_cmd, lint_cmd, timeout_secs, rounds);
+            let r = config::resolve(&repo, agents, test_cmd, lint_cmd, timeout_secs, rounds)?;
+            // Filter empties so a trailing comma / stray space in the agent list
+            // is forgiving, not a confusing "unknown agent ''" error.
             let agents = r
                 .agents
                 .split(',')
-                .map(|s| AgentSpec::parse(s.trim()))
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(AgentSpec::parse)
                 .collect::<Result<Vec<_>>>()?;
+            anyhow::ensure!(!agents.is_empty(), "no agents specified");
             let cfg = RaceConfig {
                 task: task.clone(),
                 agents,
@@ -132,8 +138,13 @@ async fn main() -> Result<()> {
             };
 
             // The cockpit path: full-screen live view + interactive review.
-            // History/ratings still get recorded from whatever it returns.
+            // Apply is handled INTERACTIVELY inside the TUI, so --apply /
+            // --save-patch / green-only don't apply here; clap rejects --apply
+            // + --tui at parse time, and we note the config case if it's set.
             if tui {
+                if r.auto_apply_green {
+                    eprintln!("(note: apply is interactive in --tui; config apply=\"green-only\" ignored)");
+                }
                 if let Some(res) = tui::run(&repo, cfg, r.rounds).await? {
                     if let Err(err) = history::append(&repo, &task, res.rounds_run, &res.outcome) {
                         eprintln!("(history not recorded: {err:#})");
@@ -166,12 +177,39 @@ async fn main() -> Result<()> {
                 eprintln!("(ratings not updated: {err:#})");
             }
 
+            // Save + apply happen in BOTH modes (a verified bug was that
+            // --json silently dropped them). In json mode the patch is saved
+            // quietly and the human-facing podium is replaced by JSON.
+            let patch_file = if json {
+                save_winner_patch(&best_outcome, save_patch.as_deref())?
+            } else {
+                report(&best_outcome, save_patch.as_deref())?
+            };
+            // apply_winner is SILENT (returns who was applied, or None); the
+            // caller decides where the message goes — a stray println! here
+            // would corrupt --json stdout (a bug the e2e gauntlet caught).
+            let applied = if apply || r.auto_apply_green {
+                let who = apply_winner(&best_outcome, &repo)?;
+                if let Some(agent) = &who {
+                    if json {
+                        eprintln!("applied {agent}'s patch to {}", repo.display());
+                    } else {
+                        println!("applied {agent}'s patch to {}", repo.display());
+                    }
+                }
+                who
+            } else {
+                None
+            };
+
             if json {
                 #[derive(serde::Serialize)]
                 struct JsonReport<'a> {
                     task: &'a str,
                     rounds_run: usize,
                     stop_reason: &'a Option<agon_core::evolve::StopReason>,
+                    patch_file: Option<String>,
+                    applied: Option<String>,
                     outcome: &'a RaceOutcome,
                 }
                 println!(
@@ -180,14 +218,11 @@ async fn main() -> Result<()> {
                         task: &task,
                         rounds_run,
                         stop_reason: &stop_reason,
+                        patch_file: patch_file.map(|p| p.display().to_string()),
+                        applied,
                         outcome: &best_outcome,
                     })?
                 );
-            } else {
-                let patch_file = report(&best_outcome, save_patch.as_deref())?;
-                if apply || r.auto_apply_green {
-                    apply_winner(&best_outcome, patch_file.as_deref(), &repo)?;
-                }
             }
         }
         Cmd::Init { repo, force } => {
@@ -345,9 +380,34 @@ fn print_event(event: RaceEvent, quiet: bool) {
     }
 }
 
-/// Print the podium and save the winning patch. Returns the path the patch
-/// was written to (None if the winner had no diff), so `--apply` operates on
-/// the exact file we just wrote — never a stale one.
+/// Write the winner's patch to disk (quietly). Returns the absolute path, or
+/// None if there's no applicable diff. Used by both human and --json modes.
+fn save_winner_patch(
+    outcome: &RaceOutcome,
+    save_patch: Option<&std::path::Path>,
+) -> Result<Option<PathBuf>> {
+    let Some(winner) = outcome.winner() else {
+        return Ok(None);
+    };
+    if winner.patch.is_empty() {
+        return Ok(None);
+    }
+    // A per-run-unique default path, so the printed "apply it with" instruction
+    // can't be silently clobbered by a concurrent race writing a fixed file.
+    let path = save_patch
+        .map(|p| p.to_path_buf())
+        .unwrap_or_else(unique_patch_path);
+    if let Some(parent) = path.parent() {
+        std::fs::create_dir_all(parent).ok();
+    }
+    std::fs::write(&path, &winner.patch)
+        .with_context(|| format!("could not save patch to {}", path.display()))?;
+    // Absolute path so a relative --save-patch (resolved against CWD here)
+    // isn't later re-resolved against a different directory by anyone.
+    Ok(Some(path.canonicalize().unwrap_or(path)))
+}
+
+/// Print the podium, save the winning patch, and tell the user how to apply it.
 fn report(outcome: &RaceOutcome, save_patch: Option<&std::path::Path>) -> Result<Option<PathBuf>> {
     println!(
         "\n=== VERDICT (base {}) ===",
@@ -363,63 +423,87 @@ fn report(outcome: &RaceOutcome, save_patch: Option<&std::path::Path>) -> Result
         println!("{medal} {} — {}", v.agent, v.explanation);
     }
 
-    let Some(winner) = outcome.winner() else {
-        return Ok(None);
-    };
-    if winner.patch.is_empty() {
-        println!("\nwinner produced no diff — nothing to apply");
-        return Ok(None);
+    let path = save_winner_patch(outcome, save_patch)?;
+    match &path {
+        None => println!("\nwinner produced no diff — nothing to apply"),
+        Some(p) => println!(
+            "\nwinning patch ({} lines changed) saved to {}\napply it with:  git apply {}",
+            outcome.winner().map(|w| w.score.diff_lines).unwrap_or(0),
+            p.display(),
+            p.display()
+        ),
     }
-
-    let path = save_patch
-        .map(|p| p.to_path_buf())
-        .unwrap_or_else(default_patch_path);
-    if let Some(parent) = path.parent() {
-        std::fs::create_dir_all(parent).ok();
-    }
-    std::fs::write(&path, &winner.patch)
-        .with_context(|| format!("could not save patch to {}", path.display()))?;
-    println!(
-        "\nwinning patch ({} lines changed) saved to {}\napply it with:  git apply {}",
-        winner.score.diff_lines,
-        path.display(),
-        path.display()
-    );
-    Ok(Some(path))
+    Ok(path)
 }
 
 /// `--apply`: put the winning patch straight into the user's repo — with the
 /// one non-negotiable guard that a RED winner is never applied. "Winner" only
 /// means "best of this field"; it can still be a failure.
-fn apply_winner(
-    outcome: &RaceOutcome,
-    patch_file: Option<&std::path::Path>,
-    repo: &std::path::Path,
-) -> Result<()> {
-    let (Some(winner), Some(patch_file)) = (outcome.winner(), patch_file) else {
-        return Ok(());
+///
+/// Applies the IN-MEMORY patch via `git apply -` (stdin), NOT by re-reading a
+/// file — so a concurrent race that overwrote the shared file can't make us
+/// apply someone else's patch (the verified TOCTOU).
+///
+/// Silent by design: returns Some(agent) if a patch was applied, None if
+/// skipped (no winner / RED / empty diff). The caller prints, so this never
+/// pollutes --json stdout. A RED skip note goes to stderr here (safe in both
+/// modes) since it's advisory, not data.
+fn apply_winner(outcome: &RaceOutcome, repo: &std::path::Path) -> Result<Option<String>> {
+    let Some(winner) = outcome.winner() else {
+        return Ok(None);
     };
     if !winner.score.green {
-        println!("--apply skipped: the winner's tests are RED — review the patch manually");
-        return Ok(());
+        eprintln!("--apply skipped: the winner's tests are RED — review the patch manually");
+        return Ok(None);
     }
-    let status = std::process::Command::new("git")
+    if winner.patch.is_empty() {
+        return Ok(None);
+    }
+    git_apply_stdin(repo, &winner.patch)?;
+    Ok(Some(winner.agent.clone()))
+}
+
+/// Feed a patch to `git apply` over stdin. Shared by --apply and the TUI.
+pub(crate) fn git_apply_stdin(repo: &std::path::Path, patch: &str) -> Result<()> {
+    use std::io::Write;
+    use std::process::Stdio;
+
+    let mut child = std::process::Command::new("git")
         .current_dir(repo)
-        .arg("apply")
-        .arg(patch_file)
-        .status()
+        .args(["apply", "-"])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
         .context("could not run git apply")?;
+    child
+        .stdin
+        .take()
+        .context("git apply stdin unavailable")?
+        .write_all(patch.as_bytes())
+        .context("could not write patch to git apply")?;
+    let out = child
+        .wait_with_output()
+        .context("git apply did not finish")?;
     anyhow::ensure!(
-        status.success(),
-        "git apply failed — has the repo changed since the race started?"
+        out.status.success(),
+        "git apply failed: {}",
+        String::from_utf8_lossy(&out.stderr).trim()
     );
-    println!("applied {} to {}", patch_file.display(), repo.display());
     Ok(())
 }
 
-fn default_patch_path() -> PathBuf {
+/// `~/.agon/patches/winner-<secs>-<pid>.patch` — unique per run.
+fn unique_patch_path() -> PathBuf {
     let home = std::env::var("HOME").unwrap_or_else(|_| ".".into());
-    PathBuf::from(home).join(".agon/last-winner.patch")
+    let secs = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0);
+    PathBuf::from(home).join(format!(
+        ".agon/patches/winner-{secs}-{}.patch",
+        std::process::id()
+    ))
 }
 
 /// Self-contained demo: fixture repo + three scripted agents. Zero setup, no
