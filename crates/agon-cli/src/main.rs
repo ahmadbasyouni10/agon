@@ -8,6 +8,41 @@ mod config;
 mod history;
 mod tui;
 
+/// Minimal ANSI coloring for the plain (non-TUI) output. Respects `NO_COLOR`
+/// and only paints when stdout is a real terminal, so piped/redirected output
+/// and `--json` stay clean.
+mod paint {
+    use std::io::IsTerminal;
+    use std::sync::OnceLock;
+
+    fn on() -> bool {
+        static O: OnceLock<bool> = OnceLock::new();
+        *O.get_or_init(|| std::env::var_os("NO_COLOR").is_none() && std::io::stdout().is_terminal())
+    }
+    fn wrap(s: &str, code: &str) -> String {
+        if on() {
+            format!("\x1b[{code}m{s}\x1b[0m")
+        } else {
+            s.to_string()
+        }
+    }
+    pub fn green(s: &str) -> String {
+        wrap(s, "32")
+    }
+    pub fn red(s: &str) -> String {
+        wrap(s, "31")
+    }
+    pub fn gold(s: &str) -> String {
+        wrap(s, "1;33")
+    }
+    pub fn bold(s: &str) -> String {
+        wrap(s, "1")
+    }
+    pub fn dim(s: &str) -> String {
+        wrap(s, "2")
+    }
+}
+
 use std::path::PathBuf;
 use std::time::Duration;
 
@@ -1268,7 +1303,8 @@ fn save_winner_patch(
 /// Print the podium, save the winning patch, and tell the user how to apply it.
 fn report(outcome: &RaceOutcome, save_patch: Option<&std::path::Path>) -> Result<Option<PathBuf>> {
     println!(
-        "\n=== VERDICT (base {}) ===",
+        "\n{} (base {})",
+        paint::bold("=== VERDICT ==="),
         &outcome.base[..12.min(outcome.base.len())]
     );
     for (i, v) in outcome.verdicts.iter().enumerate() {
@@ -1278,7 +1314,19 @@ fn report(outcome: &RaceOutcome, save_patch: Option<&std::path::Path>) -> Result
             2 => "🥉",
             _ => "  ",
         };
-        println!("{medal} {} — {}", v.agent, v.explanation);
+        // Agent in podium color, explanation tinted by the result.
+        let agent = match i {
+            0 => paint::gold(&v.agent),
+            _ => paint::bold(&v.agent),
+        };
+        let expl = if v.score.green && !v.score.empty_suite {
+            paint::green(&v.explanation)
+        } else if v.score.attempted {
+            paint::red(&v.explanation)
+        } else {
+            paint::dim(&v.explanation)
+        };
+        println!("{medal} {agent} — {expl}");
     }
 
     let path = save_winner_patch(outcome, save_patch)?;
