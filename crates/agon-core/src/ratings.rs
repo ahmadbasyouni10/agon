@@ -40,6 +40,13 @@ impl Default for AgentRating {
 /// scripts. The outer key is a repo identity (its canonical path); the inner
 /// map is that repo's agent → rating. BTreeMaps keep the JSON file and the
 /// leaderboard in a stable, diff-friendly order.
+///
+/// Concurrency: the update is load → modify → atomic-save (temp + rename), NOT
+/// locked. The atomic save means a reader never sees a half-written file, but
+/// two agon processes racing the SAME repo at once can still last-writer-wins
+/// away one race's rating delta. That's an accepted trade: ratings are a
+/// derived cache (a lost Elo nudge self-corrects over the next race), not user
+/// data worth a lockfile's stale-lock failure modes.
 #[derive(Debug, Default, Serialize, Deserialize)]
 pub struct Store {
     #[serde(default)]
