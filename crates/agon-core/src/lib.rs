@@ -28,6 +28,27 @@ pub async fn ollama_is_up(url: &str) -> bool {
     reqwest::Client::new().get(url).send().await.is_ok()
 }
 
+/// The models a local Ollama has PULLED (from `/api/tags`), or `None` if Ollama
+/// isn't reachable. Lets the CLI skip an `ollama:<model>` agent whose model
+/// isn't installed instead of racing it to a guaranteed failure.
+pub async fn ollama_models() -> Option<Vec<String>> {
+    #[derive(Deserialize)]
+    struct Tags {
+        models: Vec<Tag>,
+    }
+    #[derive(Deserialize)]
+    struct Tag {
+        name: String,
+    }
+    let resp = reqwest::Client::new()
+        .get("http://localhost:11434/api/tags")
+        .send()
+        .await
+        .ok()?;
+    let tags: Tags = resp.json().await.ok()?;
+    Some(tags.models.into_iter().map(|t| t.name).collect())
+}
+
 #[derive(Serialize)]
 struct ChatRequest<'a> {
     model: &'a str,

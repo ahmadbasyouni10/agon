@@ -316,6 +316,9 @@ async fn main() -> Result<()> {
             // with the same label, an agent that plays itself in the ratings,
             // and colliding rows in the TUI. Reject them with a clear message.
             ensure_unique_agent_names(&agents)?;
+            // Skip agents whose tool isn't installed here (adapts the default to
+            // this machine instead of a guaranteed failed verdict).
+            let agents = available_contenders(agents).await?;
             // Friendly preflight: a clear message for "not a git repo / no
             // commits", and a heads-up when the working tree is dirty (agon
             // races against HEAD, so uncommitted changes are invisible).
@@ -895,6 +898,7 @@ async fn fix_command(
     let r = config::resolve(&repo, agents, test_cmd, None, None, rounds.or(Some(2)))?;
     let agents = parse_contenders(&r.agents, &r.providers)?;
     ensure_unique_agent_names(&agents)?;
+    let agents = available_contenders(agents).await?;
 
     // Probe HEAD to find the failure the agents must fix.
     if !json {
@@ -970,6 +974,7 @@ async fn tdd_command(
     let r = config::resolve(&repo, agents, test_cmd, None, None, Some(1))?;
     let racers = parse_contenders(&r.agents, &r.providers)?;
     ensure_unique_agent_names(&racers)?;
+    let racers = available_contenders(racers).await?;
 
     // The author writes the tests. Default: claude if present, else the first
     // racer's brain (a strong model matters most here).
@@ -1042,6 +1047,7 @@ async fn bench_command(
     let r = config::resolve(&repo, agents, test_cmd, None, None, Some(1))?;
     let contenders = parse_contenders(&r.agents, &r.providers)?;
     ensure_unique_agent_names(&contenders)?;
+    let contenders = available_contenders(contenders).await?;
     let rateable = rateable_names(&contenders);
 
     let text = std::fs::read_to_string(&tasks_file)
@@ -1121,6 +1127,7 @@ async fn verify_command(
     let r = config::resolve(&repo, agents, test_cmd, None, None, Some(1))?;
     let attackers = parse_contenders(&r.agents, &r.providers)?;
     ensure_unique_agent_names(&attackers)?;
+    let attackers = available_contenders(attackers).await?;
     let task = match &brief {
         Some(b) => format!("{}\n\nFOCUS: {b}", agon_core::verify::ATTACK_BRIEF),
         None => agon_core::verify::ATTACK_BRIEF.to_string(),
@@ -1364,6 +1371,84 @@ fn enable_cost_capture_if_budgeted(budget: Option<f64>) {
     if budget.is_some() {
         std::env::set_var("AGON_CAPTURE_COST", "1");
     }
+}
+
+/// Is `bin` runnable on THIS machine — an executable on PATH, or an existing
+/// file if it's a path? Checked WITHOUT running it (a `--version` probe misfires
+/// on tools that don't support that flag), so it's safe for any provider.
+fn bin_available(bin: &str) -> bool {
+    if bin.contains('/') {
+        return std::path::Path::new(bin).exists();
+    }
+    std::env::var_os("PATH")
+        .map(|path| std::env::split_paths(&path).any(|dir| dir.join(bin).is_file()))
+        .unwrap_or(false)
+}
+
+/// Why this agent can't run here, or None if it can. `ollama` is the list of
+/// pulled models (None = Ollama not running); it's probed once per race.
+fn agent_unavailable_reason(spec: &AgentSpec, ollama: &Option<Vec<String>>) -> Option<String> {
+    let first_word = |cmd: &str| cmd.split_whitespace().next().unwrap_or(cmd).to_string();
+    match spec {
+        AgentSpec::Claude => {
+            (!bin_available("claude")).then(|| "the `claude` CLI is not installed".to_string())
+        }
+        AgentSpec::Codex => {
+            (!bin_available("codex")).then(|| "the `codex` CLI is not installed".to_string())
+        }
+        AgentSpec::Provider { command, .. } => {
+            let bin = first_word(command);
+            (!bin_available(&bin)).then(|| format!("`{bin}` is not installed"))
+        }
+        // A custom: agent is an explicit user script — don't second-guess it.
+        AgentSpec::Custom { .. } => None,
+        AgentSpec::Local { model } => match ollama {
+            None => Some("Ollama is not running (start it with `ollama serve`)".to_string()),
+            Some(models) => {
+                let have = models
+                    .iter()
+                    .any(|m| m == model || m.split(':').next() == model.split(':').next());
+                (!have).then(|| format!("model not pulled (run `ollama pull {model}`)"))
+            }
+        },
+    }
+}
+
+/// Drop agents whose tool isn't installed here — with a note — so a default
+/// like `claude,ollama:qwen3.5:9b` ADAPTS to whatever this machine has instead
+/// of racing an agent to a guaranteed failed verdict. Errors only if nothing is
+/// left to race, so a real misconfiguration still fails loudly.
+async fn available_contenders(contenders: Vec<Contender>) -> Result<Vec<Contender>> {
+    // Probe Ollama's pulled models ONCE, and only if a local agent is in play.
+    let ollama = if contenders
+        .iter()
+        .any(|c| matches!(c.spec, AgentSpec::Local { .. }))
+    {
+        agon_core::ollama_models().await
+    } else {
+        None
+    };
+
+    let mut kept = Vec::new();
+    let mut dropped = Vec::new();
+    for c in contenders {
+        match agent_unavailable_reason(&c.spec, &ollama) {
+            None => kept.push(c),
+            Some(why) => dropped.push(format!("{} — {why}", c.name())),
+        }
+    }
+    if !dropped.is_empty() {
+        eprintln!("note: skipping unavailable agent(s):");
+        for d in &dropped {
+            eprintln!("  · {d}");
+        }
+    }
+    anyhow::ensure!(
+        !kept.is_empty(),
+        "none of the requested agents are available here — install claude/codex, run \
+         `ollama serve` and pull a model, or define a [providers.*] agent in .agon.toml"
+    );
+    Ok(kept)
 }
 
 /// The display names whose results should feed the leaderboard, decided by
@@ -1936,4 +2021,48 @@ async fn demo_worktrees() -> Result<()> {
     println!("\n--- git worktree list (after the agents were dropped) ---");
     println!("{}", worktree::list(&repo).await?);
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn bin_available_finds_path_binaries() {
+        assert!(bin_available("sh"), "sh is on every unix PATH");
+        assert!(!bin_available("definitely-not-a-real-binary-xyz"));
+        // A path-form binary is checked as a file.
+        assert!(!bin_available("/no/such/tool"));
+    }
+
+    #[test]
+    fn availability_reasons_are_spec_aware() {
+        // A custom: agent is an explicit script — never second-guessed.
+        let custom = AgentSpec::Custom {
+            name: "x".into(),
+            command: "printf hi".into(),
+        };
+        assert!(agent_unavailable_reason(&custom, &None).is_none());
+
+        // A provider whose binary is missing is unavailable, with a reason.
+        let prov = AgentSpec::Provider {
+            name: "ghost".into(),
+            command: "definitely-not-a-real-binary-xyz --go".into(),
+            rateable: true,
+        };
+        assert!(agent_unavailable_reason(&prov, &None)
+            .unwrap()
+            .contains("not installed"));
+
+        // A local agent with Ollama down is unavailable.
+        let local = AgentSpec::Local {
+            model: "qwen3.5:9b".into(),
+        };
+        assert!(agent_unavailable_reason(&local, &None)
+            .unwrap()
+            .contains("Ollama is not running"));
+        // ...and available when the model is pulled.
+        let pulled = Some(vec!["qwen3.5:9b".to_string()]);
+        assert!(agent_unavailable_reason(&local, &pulled).is_none());
+    }
 }
