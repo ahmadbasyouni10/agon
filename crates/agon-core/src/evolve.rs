@@ -41,6 +41,8 @@ pub enum StopReason {
     MaxRounds,
     /// Two consecutive rounds without improvement.
     Plateau,
+    /// The dollar budget (`--budget`) was reached; no further rounds are run.
+    Budget,
 }
 
 /// The full multi-round story.
@@ -152,6 +154,20 @@ pub async fn run_generations(
                 reason: StopReason::Plateau,
             });
         }
+        // Budget guard: stop before paying for another round once cumulative
+        // spend reaches the cap. Cost is only known after a round runs, so this
+        // caps at round granularity (a single round's agents run in parallel and
+        // can't be halted mid-flight).
+        if let Some(budget) = cfg.race.budget_usd {
+            let spent: f64 = rounds.iter().map(|r| r.spent_usd()).sum();
+            if spent >= budget {
+                return Ok(EvolveOutcome {
+                    rounds,
+                    best_round,
+                    reason: StopReason::Budget,
+                });
+            }
+        }
     }
 
     Ok(EvolveOutcome {
@@ -247,6 +263,7 @@ esac
                 baseline: true,
                 agent_timeout: Duration::from_secs(20),
                 test_timeout: Duration::from_secs(20),
+                budget_usd: None,
             },
             max_rounds: 4,
             stop_on_plateau: true,
@@ -290,6 +307,7 @@ esac
                 baseline: false,
                 agent_timeout: Duration::from_secs(20),
                 test_timeout: Duration::from_secs(20),
+                budget_usd: None,
             },
             max_rounds: 10,
             stop_on_plateau: true,
@@ -302,6 +320,63 @@ esac
         // the plateau guard fires long before the 10-round budget.
         assert_eq!(outcome.reason, StopReason::Plateau);
         assert_eq!(outcome.rounds.len(), 3);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn budget_stops_the_loop_after_the_cap_is_reached() -> Result<()> {
+        let tmp = tempfile::tempdir()?;
+        let repo = tmp.path().join("proj");
+        std::fs::create_dir(&repo)?;
+        std::fs::write(repo.join("check.sh"), "exit 1\n")?; // never green
+        std::fs::write(repo.join("readme.txt"), "hi\n")?;
+        git(&repo, &["init", "-q", "-b", "main"]).await?;
+        git(&repo, &["add", "-A"]).await?;
+        git(
+            &repo,
+            &[
+                "-c",
+                "user.email=t@a.dev",
+                "-c",
+                "user.name=t",
+                "commit",
+                "-q",
+                "-m",
+                "i",
+            ],
+        )
+        .await?;
+
+        let cfg = EvolveConfig {
+            race: RaceConfig {
+                task: "never passes".into(),
+                // Each attempt "costs" $1 (echoed as a total_cost_usd trailer)
+                // and makes a change so it's not an idle red.
+                agents: vec![custom(
+                    "spender",
+                    "printf 'try\\n' > out.txt; echo '{\"total_cost_usd\": 1.0}'; true",
+                )],
+                test_cmd: "sh check.sh".into(),
+                lint_cmd: None,
+                baseline: false,
+                agent_timeout: Duration::from_secs(20),
+                test_timeout: Duration::from_secs(20),
+                budget_usd: Some(0.5), // one round ($1) already blows the cap
+            },
+            max_rounds: 10,
+            stop_on_plateau: false, // isolate the BUDGET stop, not the plateau
+        };
+
+        let (tx, _rx) = mpsc::channel(256);
+        let outcome = run_generations(&repo, cfg, tx).await?;
+
+        assert_eq!(outcome.reason, StopReason::Budget);
+        assert_eq!(
+            outcome.rounds.len(),
+            1,
+            "stops after the first over-budget round"
+        );
+        assert!(outcome.rounds[0].spent_usd() >= 1.0, "cost was captured");
         Ok(())
     }
 }

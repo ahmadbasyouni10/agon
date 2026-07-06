@@ -113,6 +113,11 @@ enum Cmd {
         /// After --branch, open a pull request with `gh` (best-effort).
         #[arg(long, requires = "branch")]
         pr: bool,
+        /// Dollar ceiling for the whole run. Enables cost capture (claude runs
+        /// with JSON output) and stops the round loop once cumulative spend
+        /// reaches it. Only claude cost is metered; local models are free.
+        #[arg(long, value_name = "USD")]
+        budget: Option<f64>,
         /// Evolutionary rounds: after a red round, the next generation gets
         /// the best diff so far + the failing test output and must beat it.
         /// Stops early on green or after 2 rounds without progress. 1 = a
@@ -163,6 +168,10 @@ enum Cmd {
         /// After --branch, open a pull request with `gh` (best-effort).
         #[arg(long, requires = "branch")]
         pr: bool,
+        /// Dollar ceiling for the run (enables cost capture; stops the loop when
+        /// reached). Only claude cost is metered; local models are free.
+        #[arg(long, value_name = "USD")]
+        budget: Option<f64>,
         /// Machine-readable JSON on stdout.
         #[arg(long)]
         json: bool,
@@ -282,12 +291,14 @@ async fn main() -> Result<()> {
             apply,
             branch,
             pr,
+            budget,
             rounds,
             json,
             synthesize,
             tui,
         } => {
             let repo = repo.canonicalize().context("repo path does not exist")?;
+            enable_cost_capture_if_budgeted(budget);
             // Layered settings: flags > .agon.toml > global config > defaults.
             let r = config::resolve(&repo, agents, test_cmd, lint_cmd, timeout_secs, rounds)?;
             // Filter empties so a trailing comma / stray space in the agent list
@@ -310,6 +321,7 @@ async fn main() -> Result<()> {
                 baseline: true,
                 agent_timeout: Duration::from_secs(r.timeout_secs),
                 test_timeout: Duration::from_secs(test_timeout_secs.unwrap_or(r.timeout_secs)),
+                budget_usd: budget,
             };
 
             // The cockpit path: full-screen live view + interactive review.
@@ -364,10 +376,11 @@ async fn main() -> Result<()> {
             apply,
             branch,
             pr,
+            budget,
             json,
         } => {
             fix_command(
-                hint, repo, agents, test_cmd, rounds, apply, branch, pr, json,
+                hint, repo, agents, test_cmd, rounds, apply, branch, pr, budget, json,
             )
             .await?;
         }
@@ -508,15 +521,15 @@ async fn run_headless(repo: &std::path::Path, cfg: RaceConfig, opts: HeadlessOpt
 
     // One round vs many: same event stream, both collapse to the best outcome.
     // A base override (TDD) forces a single round — evolve always races HEAD.
-    let (mut best_outcome, rounds_run, stop_reason) = if opts.rounds <= 1 || opts.base.is_some() {
-        (
-            race_with_live_output(repo, cfg, opts.json, opts.base.as_deref()).await?,
-            1,
-            None,
-        )
+    let (mut best_outcome, rounds_run, stop_reason, total_cost) = if opts.rounds <= 1
+        || opts.base.is_some()
+    {
+        let o = race_with_live_output(repo, cfg, opts.json, opts.base.as_deref()).await?;
+        let cost = o.spent_usd();
+        (o, 1, None, cost)
     } else {
-        let (o, n, why) = evolve_with_live_output(repo, cfg, opts.rounds, opts.json).await?;
-        (o, n, Some(why))
+        let (o, n, why, cost) = evolve_with_live_output(repo, cfg, opts.rounds, opts.json).await?;
+        (o, n, Some(why), cost)
     };
 
     // Idea-fusion: merge the attempts, keep the result only if it beats the winner.
@@ -661,12 +674,24 @@ async fn run_headless(repo: &std::path::Path, cfg: RaceConfig, opts: HeadlessOpt
         None
     };
 
+    // Report spend when we metered any (cost capture on + a paid agent ran).
+    // total_cost is 0 when capture was off (all costs None), so this stays quiet
+    // for the default free/local path.
+    if total_cost > 0.0 {
+        if opts.json {
+            eprintln!("spent ${total_cost:.4}");
+        } else {
+            println!("\n💵 spent ${total_cost:.4} this run");
+        }
+    }
+
     if opts.json {
         #[derive(serde::Serialize)]
         struct JsonReport<'a> {
             task: &'a str,
             rounds_run: usize,
             stop_reason: &'a Option<agon_core::evolve::StopReason>,
+            spent_usd: f64,
             patch_file: Option<String>,
             applied: Option<String>,
             outcome: &'a RaceOutcome,
@@ -677,6 +702,7 @@ async fn run_headless(repo: &std::path::Path, cfg: RaceConfig, opts: HeadlessOpt
                 task: &opts.task,
                 rounds_run,
                 stop_reason: &stop_reason,
+                spent_usd: total_cost,
                 patch_file: patch_file.map(|p| p.display().to_string()),
                 applied,
                 outcome: &best_outcome,
@@ -824,9 +850,11 @@ async fn fix_command(
     apply: bool,
     branch: Option<String>,
     pr: bool,
+    budget: Option<f64>,
     json: bool,
 ) -> Result<()> {
     let repo = repo.canonicalize().context("repo path does not exist")?;
+    enable_cost_capture_if_budgeted(budget);
     preflight_repo(&repo)?;
     // `fix` defaults to 2 rounds (one iteration if the first attempt misses).
     let r = config::resolve(&repo, agents, test_cmd, None, None, rounds.or(Some(2)))?;
@@ -868,6 +896,7 @@ async fn fix_command(
         baseline: true,
         agent_timeout: Duration::from_secs(r.timeout_secs),
         test_timeout: Duration::from_secs(r.timeout_secs),
+        budget_usd: budget,
     };
     run_headless(
         &repo,
@@ -942,6 +971,7 @@ async fn tdd_command(
         baseline: true,
         agent_timeout: Duration::from_secs(r.timeout_secs),
         test_timeout: Duration::from_secs(r.timeout_secs),
+        budget_usd: None,
     };
     run_headless(
         &repo,
@@ -1002,6 +1032,7 @@ async fn bench_command(
             baseline: false,
             agent_timeout: Duration::from_secs(r.timeout_secs),
             test_timeout: Duration::from_secs(r.timeout_secs),
+            budget_usd: None,
         };
         let outcome = race_silent(&repo, cfg).await?;
         // Each bench task is a rated race on this repo.
@@ -1067,6 +1098,7 @@ async fn verify_command(
         baseline: true,
         agent_timeout: Duration::from_secs(r.timeout_secs),
         test_timeout: Duration::from_secs(r.timeout_secs),
+        budget_usd: None,
     };
 
     if !json {
@@ -1215,7 +1247,7 @@ async fn evolve_with_live_output(
     race: RaceConfig,
     max_rounds: u32,
     quiet: bool,
-) -> Result<(RaceOutcome, usize, agon_core::evolve::StopReason)> {
+) -> Result<(RaceOutcome, usize, agon_core::evolve::StopReason, f64)> {
     use agon_core::evolve::{self, EvolveConfig};
 
     if !quiet {
@@ -1249,12 +1281,15 @@ async fn evolve_with_live_output(
     }
     let rounds_run = outcome.rounds.len();
     let reason = outcome.reason.clone();
+    // Sum spend across ALL rounds BEFORE we drop them below.
+    let total_cost: f64 = outcome.rounds.iter().map(|r| r.spent_usd()).sum();
     // Move the best round's outcome out (swap_remove is O(1) and we're done
     // with the rest — a small ownership trick worth reading).
     Ok((
         outcome.rounds.swap_remove(outcome.best_round),
         rounds_run,
         reason,
+        total_cost,
     ))
 }
 
@@ -1284,6 +1319,16 @@ fn record_ratings(
     let mut store = agon_core::ratings::Store::load(&path)?;
     store.update_from_ranking(&repo_key(repo), &ranked);
     store.save(&path)
+}
+
+/// Turn on cost capture (claude runs with JSON output so we can read
+/// total_cost_usd) whenever a dollar budget is set. Off by default, so the
+/// proven default claude invocation is never changed unasked. This is process
+/// env, read by `agent::run` — the same env pattern as AGON_JOBS.
+fn enable_cost_capture_if_budgeted(budget: Option<f64>) {
+    if budget.is_some() {
+        std::env::set_var("AGON_CAPTURE_COST", "1");
+    }
 }
 
 /// The display names whose results should feed the leaderboard, decided by
@@ -1781,6 +1826,7 @@ async fn demo_race() -> Result<()> {
         test_cmd: "sh check.sh".into(),
         agent_timeout: Duration::from_secs(30),
         test_timeout: Duration::from_secs(30),
+        budget_usd: None,
     };
     let outcome = race_with_live_output(&repo, cfg, false, None).await?;
     let effective = outcome.winner().map(|w| w.patch.clone());

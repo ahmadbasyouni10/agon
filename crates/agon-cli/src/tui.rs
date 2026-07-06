@@ -677,6 +677,7 @@ mod tests {
             },
             patch: "--- a/src/parse.rs\n+++ b/src/parse.rs\n@@\n-old\n+new\n".into(),
             test_tail: "test parse::iso ... FAILED".into(),
+            cost_usd: None,
         };
         RaceOutcome {
             base: "a1b2c3d4e5f6abcd".into(),

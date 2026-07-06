@@ -64,6 +64,7 @@ mod tests {
             explanation: String::new(),
             patch: patch.into(),
             test_tail: tail.into(),
+            cost_usd: None,
         }
     }
 

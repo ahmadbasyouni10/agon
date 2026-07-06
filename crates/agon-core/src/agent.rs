@@ -194,6 +194,29 @@ pub struct Attempt {
     /// The last chunk of the agent's combined stdout+stderr — enough to debug
     /// a weird attempt without storing megabytes.
     pub output_tail: String,
+    /// Dollars this attempt cost, when we can know it: 0.0 for local (free)
+    /// models, the parsed `total_cost_usd` for claude WHEN cost capture is on
+    /// (opt-in via AGON_CAPTURE_COST / `--budget`), and None otherwise.
+    pub cost_usd: Option<f64>,
+}
+
+/// Cost capture is opt-in because it changes claude's invocation to JSON output
+/// (`main` sets AGON_CAPTURE_COST when `--budget` is passed). Kept off by
+/// default so the proven default invocation is never altered unasked.
+fn cost_capture_on() -> bool {
+    std::env::var("AGON_CAPTURE_COST").is_ok()
+}
+
+/// Pull `total_cost_usd` out of `claude -p --output-format json` output.
+/// Best-effort: None if the field isn't present (e.g. capture was off).
+pub fn parse_claude_cost(output: &str) -> Option<f64> {
+    let key = "\"total_cost_usd\"";
+    let after = output.find(key)? + key.len();
+    let rest = output[after..].trim_start().strip_prefix(':')?.trim_start();
+    let end = rest
+        .find(|c: char| !matches!(c, '0'..='9' | '.' | '-' | '+' | 'e' | 'E'))
+        .unwrap_or(rest.len());
+    rest[..end].parse().ok()
 }
 
 /// Run one agent against `task` inside `workdir`, with a hard time budget.
@@ -204,9 +227,16 @@ pub async fn run(spec: &AgentSpec, task: &str, workdir: &Path, timeout: Duration
         AgentSpec::Claude => {
             // -p = print/headless mode; acceptEdits lets it write files without
             // an interactive permission prompt (it's editing a throwaway
-            // worktree, not the user's checkout).
+            // worktree, not the user's checkout). --output-format json (only
+            // when cost capture is on) adds a machine-readable trailer carrying
+            // total_cost_usd; it still edits files exactly the same.
+            let fmt = if cost_capture_on() {
+                " --output-format json"
+            } else {
+                ""
+            };
             let cmd = format!(
-                "claude -p --permission-mode acceptEdits {}",
+                "claude -p --permission-mode acceptEdits{fmt} {}",
                 shell_quote(task)
             );
             run_cli(&cmd, workdir, timeout).await
@@ -223,12 +253,21 @@ pub async fn run(spec: &AgentSpec, task: &str, workdir: &Path, timeout: Duration
 
     let duration = started.elapsed();
     match result {
-        Ok((outcome, output_tail)) => Attempt {
-            agent: spec.name(),
-            outcome,
-            duration,
-            output_tail,
-        },
+        Ok((outcome, output_tail)) => {
+            let cost_usd = match spec {
+                AgentSpec::Local { .. } => Some(0.0), // local models are free
+                // claude reports total_cost_usd (when capture is on); codex and
+                // custom agents may too — parse it if present, else None.
+                _ => parse_claude_cost(&output_tail),
+            };
+            Attempt {
+                agent: spec.name(),
+                outcome,
+                duration,
+                output_tail,
+                cost_usd,
+            }
+        }
         Err(err) => Attempt {
             agent: spec.name(),
             // `{err:#}` prints the whole anyhow context chain on one line —
@@ -239,6 +278,7 @@ pub async fn run(spec: &AgentSpec, task: &str, workdir: &Path, timeout: Duration
             },
             duration,
             output_tail: String::new(),
+            cost_usd: None,
         },
     }
 }
@@ -417,6 +457,16 @@ fn shell_quote(s: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn parses_claude_cost_from_json_trailer() {
+        let json = r#"{"type":"result","result":"done","session_id":"x","total_cost_usd":0.0123,"usage":{}}"#;
+        assert_eq!(parse_claude_cost(json), Some(0.0123));
+        // Integer / no-decimal form.
+        assert_eq!(parse_claude_cost(r#""total_cost_usd": 2 }"#), Some(2.0));
+        // Absent field → None (e.g. capture was off, plain text output).
+        assert_eq!(parse_claude_cost("just some text, no cost here"), None);
+    }
 
     #[test]
     fn parses_every_spec_shape() {

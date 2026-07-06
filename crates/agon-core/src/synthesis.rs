@@ -104,6 +104,7 @@ mod tests {
             explanation: "x".into(),
             patch: patch.into(),
             test_tail: String::new(),
+            cost_usd: None,
         }
     }
 
@@ -169,6 +170,7 @@ mod tests {
             baseline: false,
             agent_timeout: std::time::Duration::from_secs(20),
             test_timeout: std::time::Duration::from_secs(20),
+            budget_usd: None,
         };
         let (tx, _rx) = mpsc::channel(64);
         let outcome = race::run_race(&repo, cfg.clone(), tx).await?;

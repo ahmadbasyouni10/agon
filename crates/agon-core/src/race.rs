@@ -60,6 +60,10 @@ pub struct RaceConfig {
     pub baseline: bool,
     pub agent_timeout: Duration,
     pub test_timeout: Duration,
+    /// Optional dollar ceiling for the whole run. None = no cap (and no cost
+    /// capture). When set, cost capture is enabled and the evolve loop stops
+    /// between rounds once cumulative spend reaches it.
+    pub budget_usd: Option<f64>,
 }
 
 /// How the world looked before any agent touched it.
@@ -111,6 +115,9 @@ pub struct Verdict {
     pub patch: String,
     /// Evidence: the tail of the test run in this agent's worktree.
     pub test_tail: String,
+    /// Dollars this attempt cost, when known (0.0 local, parsed for claude when
+    /// cost capture is on, None otherwise). See `agent::Attempt::cost_usd`.
+    pub cost_usd: Option<f64>,
 }
 
 /// A finished race: verdicts sorted best-first, plus the base everyone raced from.
@@ -126,6 +133,12 @@ pub struct RaceOutcome {
 impl RaceOutcome {
     pub fn winner(&self) -> Option<&Verdict> {
         self.verdicts.first()
+    }
+
+    /// Total known dollar cost of this round — sums verdicts whose cost we know
+    /// (0 when cost capture is off, since every cost is then None).
+    pub fn spent_usd(&self) -> f64 {
+        self.verdicts.iter().filter_map(|v| v.cost_usd).sum()
     }
 }
 
@@ -291,6 +304,7 @@ async fn run_one(
                     diff_lines: 0,
                     duration_ms: 0,
                 },
+                cost_usd: None,
                 explanation: reason.clone(),
                 patch: String::new(),
                 test_tail: reason,
@@ -415,12 +429,14 @@ pub(crate) async fn attempt_and_judge(
         .await
         .ok();
 
+    let cost_usd = attempt.cost_usd;
     Ok(Verdict {
         agent: contender.name(),
         score,
         explanation,
         patch: diff.map(|d| d.patch).unwrap_or_default(),
         test_tail: report.map(|r| r.tail).unwrap_or(attempt.output_tail),
+        cost_usd,
     })
     // `guard` drops here → worktree + branch are removed. The patch text
     // survives in the Verdict; the directory does not need to.
@@ -537,6 +553,7 @@ mod tests {
             baseline: true,
             agent_timeout: Duration::from_secs(20),
             test_timeout: Duration::from_secs(20),
+            budget_usd: None,
         };
 
         let (tx, mut rx) = mpsc::channel(64);
@@ -591,6 +608,7 @@ mod tests {
             baseline: false,
             agent_timeout: Duration::from_secs(20),
             test_timeout: Duration::from_secs(20),
+            budget_usd: None,
         };
 
         let (tx, _rx) = mpsc::channel(64);
@@ -634,6 +652,7 @@ mod tests {
             baseline: false,
             agent_timeout: Duration::from_secs(20),
             test_timeout: Duration::from_secs(20),
+            budget_usd: None,
         };
 
         let (tx, _rx) = mpsc::channel(64);

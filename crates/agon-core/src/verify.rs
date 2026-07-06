@@ -191,6 +191,7 @@ mod tests {
             baseline: true,
             agent_timeout: Duration::from_secs(20),
             test_timeout: Duration::from_secs(20),
+            budget_usd: None,
         };
         let (tx, _rx) = mpsc::channel(64);
         let report = run_verify(&repo, cfg, tx).await?;

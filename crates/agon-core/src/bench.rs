@@ -95,6 +95,7 @@ mod tests {
             explanation: String::new(),
             patch: "x".into(),
             test_tail: String::new(),
+            cost_usd: None,
         }
     }
 
