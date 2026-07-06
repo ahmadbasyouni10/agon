@@ -41,8 +41,14 @@ pub fn tally(outcomes: &[RaceOutcome]) -> BenchReport {
 
     for outcome in outcomes {
         if let Some(w) = outcome.winner() {
-            ensure(&mut m, &w.agent);
-            m.get_mut(&w.agent).unwrap().wins += 1;
+            // A "win" requires an actually-verified GREEN, not merely ranking
+            // first: `winner()` is the least-bad verdict, which on a task nobody
+            // passed is a red or crashed attempt. Crediting that would let an
+            // agent that never passed anything top the board.
+            if w.score.green && !w.score.empty_suite {
+                ensure(&mut m, &w.agent);
+                m.get_mut(&w.agent).unwrap().wins += 1;
+            }
         }
         for v in &outcome.verdicts {
             ensure(&mut m, &v.agent);
@@ -122,5 +128,20 @@ mod tests {
         assert_eq!(qwen.races, 2);
         // Best-first ordering: claude leads.
         assert_eq!(report.tallies[0].agent, "claude");
+    }
+
+    #[test]
+    fn a_task_nobody_passed_credits_no_win() {
+        // Both red: winner() is the least-bad verdict, but nobody actually
+        // passed, so no win is credited — only races (and zero greens).
+        let outcomes = vec![outcome(vec![
+            verdict("claude", false),
+            verdict("qwen", false),
+        ])];
+        let report = tally(&outcomes);
+        let claude = report.tallies.iter().find(|t| t.agent == "claude").unwrap();
+        assert_eq!(claude.wins, 0, "a red 'winner' is not a win");
+        assert_eq!(claude.greens, 0);
+        assert_eq!(claude.races, 1);
     }
 }

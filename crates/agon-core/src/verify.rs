@@ -25,8 +25,32 @@ pub struct VerifyReport {
     /// Attackers who broke the suite (their added test fails), best exploit
     /// first (smallest diff = cleanest reproduction).
     pub breakers: Vec<Verdict>,
-    /// How many attackers failed to break it (the code held up against them).
+    /// Attackers that ran and added a test but did NOT break it — the code held
+    /// up against them.
     pub survivors: usize,
+    /// Attackers that never ran (crashed or timed out). They tested nothing, so
+    /// they count as neither a break nor as the code holding up — tracked
+    /// separately so "everyone crashed" can't be reported as robustness.
+    pub no_shows: usize,
+}
+
+/// Best-effort: does the test output show the harness never actually ran the
+/// tests because the code didn't build/compile? Such a "red" is the attacker's
+/// broken test, not a bug in the code under test. Deliberately conservative —
+/// only strong, unambiguous compile/collection-abort markers — so a genuine
+/// failing assertion is never mistaken for a build error.
+fn looks_like_build_failure(tail: &str) -> bool {
+    let t = tail.to_ascii_lowercase();
+    [
+        "could not compile",
+        "error[e", // rustc error codes, e.g. error[E0425]
+        "compilation failed",
+        "syntaxerror",         // python
+        "modulenotfounderror", // python import
+        "cannot find module",  // node
+    ]
+    .iter()
+    .any(|m| t.contains(m))
 }
 
 /// Race attackers against the current code. `cfg.task` should be the attack
@@ -60,21 +84,26 @@ pub async fn run_verify(
 
     let mut breakers = Vec::new();
     let mut survivors = 0;
+    let mut no_shows = 0;
     for v in outcome.verdicts {
         if !v.score.attempted {
+            // Crashed / timed out — tested nothing. Not a break, and NOT
+            // evidence the code held up.
+            no_shows += 1;
             continue;
         }
         // A genuine break: the attacker added a test (non-empty diff) and the
-        // suite went RED. When the runner reports counts, require at least one
-        // FAILED test — that distinguishes a real failing assertion from a red
-        // caused by a broken build or a deleted passing test. Exit-code-only
-        // runners (no parsed counts) fall back to the red exit code.
+        // suite went RED with a real failing test. When the runner reports
+        // counts, require failed > 0. When it doesn't (exit-code-only runner),
+        // fall back to the red exit — UNLESS the output shows the suite never
+        // ran (a compile/build error): a test that won't build is the
+        // attacker's broken code, not a bug in ours.
         let added_a_test = !v.patch.is_empty();
         let counts_parsed = v.score.passed > 0 || v.score.failed > 0;
         let a_test_actually_failed = if counts_parsed {
             v.score.failed > 0
         } else {
-            true
+            !looks_like_build_failure(&v.test_tail)
         };
         if !v.score.green && !v.score.empty_suite && added_a_test && a_test_actually_failed {
             breakers.push(v);
@@ -95,6 +124,7 @@ pub async fn run_verify(
         baseline_green,
         breakers,
         survivors,
+        no_shows,
     })
 }
 
@@ -168,6 +198,21 @@ mod tests {
         assert_eq!(report.breakers.len(), 1);
         assert_eq!(report.breakers[0].agent, "breaker");
         assert_eq!(report.survivors, 1);
+        assert_eq!(report.no_shows, 0);
         Ok(())
+    }
+
+    #[test]
+    fn build_failures_are_not_counted_as_exploits() {
+        assert!(looks_like_build_failure(
+            "error[E0425]: cannot find value `x` in this scope"
+        ));
+        assert!(looks_like_build_failure("SyntaxError: invalid syntax"));
+        assert!(looks_like_build_failure("error: could not compile `demo`"));
+        // A genuine failing assertion is NOT a build failure.
+        assert!(!looks_like_build_failure(
+            "assertion `left == right` failed\n  left: 2\n right: 3"
+        ));
+        assert!(!looks_like_build_failure("FAILED (1 failed, 3 passed)"));
     }
 }
