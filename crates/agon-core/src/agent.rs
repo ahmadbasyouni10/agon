@@ -1,18 +1,17 @@
-//! Agents — the competitors in a race.
+//! The competitors in a race.
 //!
-//! Every agent gets the same task and its own isolated worktree; how it does
+//! Every agent gets the same task and its own isolated worktree, how it does
 //! the work is its own business. The provider list is an `enum` dispatched by
-//! `match`, NOT `Box<dyn Agent>` — Rust's native `async fn` in traits isn't
-//! dyn-compatible, and the enum keeps every supported provider visible in one
+//! `match`, not `Box<dyn Agent>`, Rust's native `async fn` in traits isn't
+//! dyn compatible, and the enum keeps every supported provider visible in one
 //! place.
 //!
-//! Money rules (non-negotiable):
 //! - `Local` (Ollama) is free and the default.
-//! - `Claude`/`Codex` shell out to the *official CLIs*, which use the user's
-//!   already-authenticated subscription. We never reimplement their OAuth.
-//! - We scrub `ANTHROPIC_API_KEY`/`OPENAI_API_KEY` from every child process:
-//!   a stray key makes `claude -p` silently bill pay-as-you-go instead of the
-//!   subscription (the documented $1,800 footgun).
+//! - `Claude`/`Codex` shell out to the official CLIs, which use the user's
+//!   already authenticated subscription. Never reimplement OAuth.
+//! - Scrub `ANTHROPIC_API_KEY`/`OPENAI_API_KEY` from every child process:
+//!   a stray key makes `claude -p` silently bill pay as you go instead of the
+//!   subscription.
 
 use std::path::Path;
 use std::process::Stdio;
@@ -24,7 +23,7 @@ use tokio::process::Command;
 use crate::patch;
 
 /// Environment variables that must never reach a spawned agent OR any command
-/// run inside its worktree (tests, lint) — because those execute code the
+/// run inside its worktree (tests, lint), because those execute code the
 /// agent just wrote. `pub(crate)` so the judge scrubs the same list.
 pub(crate) const SCRUBBED_ENV: &[&str] = &["ANTHROPIC_API_KEY", "OPENAI_API_KEY"];
 
@@ -43,9 +42,9 @@ pub enum AgentSpec {
     Custom { name: String, command: String },
     /// A user-defined agent from `[providers.<name>]` config: a named CLI agent
     /// with a command template (`{task}` placeholder). This is the extension
-    /// point that makes agon provider-agnostic — gemini, aider, opencode,
-    /// cursor-agent, anything — as a rateable, persona-capable first-class
-    /// racer, not an anonymous `custom:` one-off.
+    /// point that makes agon provider-agnostic. Any CLI (gemini, aider,
+    /// opencode, cursor-agent, your own script) is a rateable, persona-capable
+    /// first-class racer, not an anonymous `custom:` one-off.
     Provider {
         name: String,
         command: String,
@@ -93,10 +92,11 @@ impl AgentSpec {
     }
 
     /// Whether results for this brain should update the persistent leaderboard.
-    /// Fixed-form providers (claude, codex, ollama) and named config providers
-    /// have a stable identity worth tracking; a `custom:` scratch agent is
-    /// throwaway. Decided by the SPEC VARIANT, never the display name — a
-    /// `custom:` agent named "claude" must not pollute the real provider's Elo.
+    /// Fixed form providers (claude, codex, ollama) and named config providers
+    /// have a stable identity worth tracking, a `custom:` scratch agent is
+    /// throwaway. Decided by the spec variant not the display name, so a
+    /// `custom:` agent named "claude" can't be mistaken for the real provider
+    /// and mess up its elo.
     pub fn is_rateable(&self) -> bool {
         match self {
             Self::Custom { .. } => false,
@@ -108,7 +108,7 @@ impl AgentSpec {
 
 /// Substitute the task into a command template: `{task}` / `{prompt}` are
 /// replaced with the task text (shell-quoted). If neither placeholder appears,
-/// the task is appended as a final argument — so both `aider --message {task}`
+/// the task is appended as a final argument, so both `aider --message {task}`
 /// (task in the middle) and a bare `mytool` (task appended) just work.
 fn render_command(command: &str, task: &str) -> String {
     let quoted = shell_quote(task);
@@ -121,17 +121,16 @@ fn render_command(command: &str, task: &str) -> String {
     }
 }
 
-/// A persona: a strategy prompt prefix + a short label. Lets the SAME model
+/// A persona: a strategy prompt prefix + a short label. Lets the same model
 /// compete against itself under different strategies (surgical vs bold vs
-/// test-first) — a cheap, genuinely novel way to see which *approach* wins on
-/// your repo, on a single Claude subscription.
+/// test first), can have multiple claudes competing at once for example.
 #[derive(Debug, Clone, PartialEq)]
 pub struct Persona {
     pub name: String,
     pub prompt: String,
 }
 
-/// Resolve a built-in persona by name, or `None` if it isn't one.
+/// Resolve a built in persona by name, or `None` if it isn't one.
 pub fn builtin_persona(name: &str) -> Option<Persona> {
     let prompt = match name {
         "surgical" => {
@@ -158,7 +157,7 @@ pub fn builtin_persona(name: &str) -> Option<Persona> {
     })
 }
 
-/// The built-in persona names, for help text and error messages.
+/// The built in persona names, for help text and error messages.
 pub const BUILTIN_PERSONAS: &[&str] = &["surgical", "bold", "test-first", "cautious"];
 
 /// A race entrant: which brain (`spec`) plus an optional persona strategy.
