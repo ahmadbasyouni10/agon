@@ -41,6 +41,16 @@ pub enum AgentSpec {
     /// how tests race deterministic "agents", and how users plug in anything
     /// we haven't wrapped yet.
     Custom { name: String, command: String },
+    /// A user-defined agent from `[providers.<name>]` config: a named CLI agent
+    /// with a command template (`{task}` placeholder). This is the extension
+    /// point that makes agon provider-agnostic — gemini, aider, opencode,
+    /// cursor-agent, anything — as a rateable, persona-capable first-class
+    /// racer, not an anonymous `custom:` one-off.
+    Provider {
+        name: String,
+        command: String,
+        rateable: bool,
+    },
 }
 
 impl AgentSpec {
@@ -78,16 +88,36 @@ impl AgentSpec {
             Self::Claude => "claude".to_string(),
             Self::Codex => "codex".to_string(),
             Self::Custom { name, .. } => name.clone(),
+            Self::Provider { name, .. } => name.clone(),
         }
     }
 
     /// Whether results for this brain should update the persistent leaderboard.
-    /// Fixed-form providers (claude, codex, ollama) have a stable identity worth
-    /// tracking across races; a `custom:` scratch agent is throwaway. Decided by
-    /// the SPEC VARIANT, never the display name — a `custom:` agent named
-    /// "claude" must not be mistaken for the real provider and pollute its Elo.
+    /// Fixed-form providers (claude, codex, ollama) and named config providers
+    /// have a stable identity worth tracking; a `custom:` scratch agent is
+    /// throwaway. Decided by the SPEC VARIANT, never the display name — a
+    /// `custom:` agent named "claude" must not pollute the real provider's Elo.
     pub fn is_rateable(&self) -> bool {
-        !matches!(self, Self::Custom { .. })
+        match self {
+            Self::Custom { .. } => false,
+            Self::Provider { rateable, .. } => *rateable,
+            _ => true,
+        }
+    }
+}
+
+/// Substitute the task into a command template: `{task}` / `{prompt}` are
+/// replaced with the task text (shell-quoted). If neither placeholder appears,
+/// the task is appended as a final argument — so both `aider --message {task}`
+/// (task in the middle) and a bare `mytool` (task appended) just work.
+fn render_command(command: &str, task: &str) -> String {
+    let quoted = shell_quote(task);
+    if command.contains("{task}") || command.contains("{prompt}") {
+        command
+            .replace("{task}", &quoted)
+            .replace("{prompt}", &quoted)
+    } else {
+        format!("{command} {quoted}")
     }
 }
 
@@ -246,8 +276,10 @@ pub async fn run(spec: &AgentSpec, task: &str, workdir: &Path, timeout: Duration
             run_cli(&cmd, workdir, timeout).await
         }
         AgentSpec::Custom { command, .. } => {
-            let cmd = format!("{command} {}", shell_quote(task));
-            run_cli(&cmd, workdir, timeout).await
+            run_cli(&render_command(command, task), workdir, timeout).await
+        }
+        AgentSpec::Provider { command, .. } => {
+            run_cli(&render_command(command, task), workdir, timeout).await
         }
     };
 
@@ -457,6 +489,39 @@ fn shell_quote(s: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn render_command_substitutes_or_appends_the_task() {
+        // Placeholder in the middle → task goes there (shell-quoted).
+        assert_eq!(
+            render_command("aider --message {task}", "fix it"),
+            "aider --message 'fix it'"
+        );
+        // {prompt} is an accepted alias.
+        assert_eq!(render_command("run {prompt}", "go"), "run 'go'");
+        // No placeholder → appended (the historical custom: behavior).
+        assert_eq!(
+            render_command("mytool --yes", "do x"),
+            "mytool --yes 'do x'"
+        );
+    }
+
+    #[test]
+    fn provider_rateability_follows_its_flag() {
+        let rated = AgentSpec::Provider {
+            name: "gemini".into(),
+            command: "gemini {task}".into(),
+            rateable: true,
+        };
+        let scratch = AgentSpec::Provider {
+            name: "throwaway".into(),
+            command: "x".into(),
+            rateable: false,
+        };
+        assert!(rated.is_rateable());
+        assert!(!scratch.is_rateable());
+        assert_eq!(rated.name(), "gemini");
+    }
 
     #[test]
     fn parses_claude_cost_from_json_trailer() {

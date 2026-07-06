@@ -5,6 +5,7 @@
 //! writes the repo file by *detecting* the project type — the "it just knew
 //! my test command" moment is the cheapest good first impression a CLI can buy.
 
+use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result};
@@ -14,6 +15,26 @@ pub const DEFAULT_AGENTS: &str = "claude,ollama:qwen3.5:9b";
 pub const DEFAULT_TEST_CMD: &str = "cargo test";
 pub const DEFAULT_TIMEOUT_SECS: u64 = 300;
 pub const DEFAULT_ROUNDS: u32 = 1;
+
+/// A user-defined agent (a `[providers.<name>]` table). This is how ANY CLI
+/// coding agent — gemini, aider, opencode, cursor-agent, your own script —
+/// becomes a first-class racer (named, rateable, persona-capable) without a
+/// code change, instead of an unnamed `custom:` one-off.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ProviderDef {
+    /// The shell command to run the agent. `{task}` (or `{prompt}`) is replaced
+    /// with the task text (shell-quoted); if neither placeholder appears, the
+    /// task is appended — so `aider --message {task}` and `mytool` both work.
+    pub command: String,
+    /// Whether this agent's results feed the per-repo leaderboard. Defaults to
+    /// true: a named provider has a stable identity, like claude/codex.
+    #[serde(default = "default_rateable")]
+    pub rateable: bool,
+}
+
+fn default_rateable() -> bool {
+    true
+}
 
 /// What a config FILE may contain. Every field optional — a file that sets
 /// only `test_cmd` is valid and everything else falls through to the next
@@ -29,6 +50,11 @@ pub struct FileConfig {
     /// What happens to a green winner's patch: "never" (save only),
     /// "green-only" (auto-apply when green). The CLI --apply flag overrides.
     pub apply: Option<String>,
+    /// User-defined agents, keyed by name (`[providers.<name>]` tables). A name
+    /// here can also OVERRIDE a built-in (e.g. point `claude` at a different
+    /// model), since the registry is consulted before the built-ins.
+    #[serde(default)]
+    pub providers: Option<BTreeMap<String, ProviderDef>>,
 }
 
 impl FileConfig {
@@ -49,6 +75,15 @@ impl FileConfig {
 
     /// Overlay `other` on top of `self`: any field `other` sets, wins.
     fn or(self, other: Self) -> Self {
+        // Providers merge per-key (a repo file adds to / overrides the global
+        // registry), unlike scalars which replace wholesale.
+        let providers = match (self.providers, other.providers) {
+            (Some(mut base), Some(over)) => {
+                base.extend(over);
+                Some(base)
+            }
+            (base, over) => over.or(base),
+        };
         Self {
             agents: other.agents.or(self.agents),
             test_cmd: other.test_cmd.or(self.test_cmd),
@@ -56,6 +91,7 @@ impl FileConfig {
             timeout_secs: other.timeout_secs.or(self.timeout_secs),
             rounds: other.rounds.or(self.rounds),
             apply: other.apply.or(self.apply),
+            providers,
         }
     }
 }
@@ -69,6 +105,9 @@ pub struct Resolved {
     pub timeout_secs: u64,
     pub rounds: u32,
     pub auto_apply_green: bool,
+    /// User-defined agents, merged across config layers. Consulted when
+    /// resolving an agent name before the built-ins.
+    pub providers: BTreeMap<String, ProviderDef>,
 }
 
 /// Merge all layers. `flag_*` params are the CLI flags (None = not passed).
@@ -94,6 +133,7 @@ pub fn resolve(
         timeout_secs: flag_timeout,
         rounds: flag_rounds,
         apply: None,
+        providers: None,
     };
     let merged = global.or(repo_cfg).or(flags);
 
@@ -117,7 +157,21 @@ pub fn resolve(
         timeout_secs: merged.timeout_secs.unwrap_or(DEFAULT_TIMEOUT_SECS),
         rounds: merged.rounds.unwrap_or(DEFAULT_ROUNDS),
         auto_apply_green,
+        providers: merged.providers.unwrap_or_default(),
     })
+}
+
+/// Load ONLY the merged provider registry (for commands like `doctor` that need
+/// the configured agents but not a full race resolve). cwd-relative repo file.
+pub fn providers(repo: &Path) -> BTreeMap<String, ProviderDef> {
+    let global = global_config_path()
+        .and_then(|p| FileConfig::load(&p).ok().flatten())
+        .unwrap_or_default();
+    let repo_cfg = FileConfig::load(&repo.join(".agon.toml"))
+        .ok()
+        .flatten()
+        .unwrap_or_default();
+    global.or(repo_cfg).providers.unwrap_or_default()
 }
 
 fn global_config_path() -> Option<PathBuf> {
@@ -171,7 +225,13 @@ pub fn init_repo(repo: &Path, force: bool) -> Result<PathBuf> {
         body.push_str(&format!("lint_cmd = {lint:?}\n"));
     }
     body.push_str(&format!(
-        "\n# agents = {DEFAULT_AGENTS:?}\n# rounds = 3\n# apply = \"green-only\"\n"
+        "\n# agents = {DEFAULT_AGENTS:?}\n# rounds = 3\n# apply = \"green-only\"\n\
+         \n# Bring ANY CLI coding agent — it becomes a first-class, rated racer.\n\
+         # {{task}} is replaced with the task (shell-quoted); omit it to append.\n\
+         # [providers.gemini]\n\
+         # command = \"gemini --yolo {{task}}\"\n\
+         # [providers.aider]\n\
+         # command = \"aider --yes-always --message {{task}}\"\n"
     ));
     std::fs::write(&path, body).with_context(|| format!("could not write {}", path.display()))?;
     Ok(path)
@@ -196,6 +256,29 @@ mod tests {
         assert_eq!(r.rounds, 5); // file beat the default
         assert_eq!(r.agents, DEFAULT_AGENTS); // default
         assert_eq!(r.timeout_secs, DEFAULT_TIMEOUT_SECS);
+    }
+
+    #[test]
+    fn provider_registry_parses_and_merges_across_layers() {
+        let tmp = tempfile::tempdir().unwrap();
+        std::fs::write(
+            tmp.path().join(".agon.toml"),
+            "agents = \"claude,gemini\"\n\
+             [providers.gemini]\n\
+             command = \"gemini --yolo {task}\"\n\
+             [providers.aider]\n\
+             command = \"aider --message {task}\"\n\
+             rateable = false\n",
+        )
+        .unwrap();
+        let r = resolve(tmp.path(), None, None, None, None, None).unwrap();
+        assert_eq!(r.providers.len(), 2);
+        assert_eq!(r.providers["gemini"].command, "gemini --yolo {task}");
+        assert!(r.providers["gemini"].rateable, "defaults to rateable");
+        assert!(
+            !r.providers["aider"].rateable,
+            "explicit rateable=false honored"
+        );
     }
 
     #[test]

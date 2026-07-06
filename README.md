@@ -125,10 +125,30 @@ clean change, no bloat, match repo style) — fairness requires identical briefs
 | `claude` | official `claude` CLI, headless | your Claude subscription |
 | `codex` | official `codex` CLI | your OpenAI subscription |
 | `ollama:<model>` | local model via Ollama, whole-file edit protocol | free |
-| `custom:<name>=<cmd>` | any shell command (task appended as arg) | — |
+| `<name>` | a `[providers.<name>]` you defined (see below) | depends |
+| `custom:<name>=<cmd>` | any shell command, inline (not rated) | — |
 
 `ANTHROPIC_API_KEY`/`OPENAI_API_KEY` are scrubbed from every agent process, so
 a stray key can never silently switch a subscription CLI to pay-as-you-go.
+
+**Bring any agent — providers.** agon isn't limited to claude/codex. Define any
+CLI coding agent in `.agon.toml` and it becomes a first-class, *rated*,
+persona-capable racer (`{task}` is the task, shell-quoted; omit it to append):
+
+```toml
+[providers.gemini]
+command = "gemini --yolo {task}"
+
+[providers.aider]
+command = "aider --yes-always --message {task}"
+
+[providers.opencode]
+command = "opencode run {task}"
+```
+
+Then `agon race "..." --agents claude,gemini,aider`. A provider name can even
+override a built-in (point `claude` at a specific model). `agon doctor` checks
+each configured provider's binary is installed.
 
 ### Personas — the same model, different strategies
 

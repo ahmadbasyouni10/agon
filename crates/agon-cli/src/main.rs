@@ -78,10 +78,10 @@ enum Cmd {
         /// Repo to race in (defaults to the current directory).
         #[arg(long, default_value = ".")]
         repo: PathBuf,
-        /// Comma-separated agents: claude | codex | ollama:<model> |
-        /// custom:<name>=<shell command>. Add a persona with @: claude@surgical,
-        /// claude@bold, ollama:qwen3.5:9b@test-first (personas: surgical, bold,
-        /// test-first, cautious) — the same model competing under strategies.
+        /// Comma-separated agents: claude | codex | ollama:<model> | a
+        /// [providers.<name>] you defined in .agon.toml | custom:<name>=<cmd>.
+        /// Add a persona with @: claude@surgical, claude@bold (personas:
+        /// surgical, bold, test-first, cautious) — one model, different strategies.
         #[arg(long)]
         agents: Option<String>,
         /// Shell command the judge runs in each worktree.
@@ -310,7 +310,7 @@ async fn main() -> Result<()> {
             let r = config::resolve(&repo, agents, test_cmd, lint_cmd, timeout_secs, rounds)?;
             // Filter empties so a trailing comma / stray space in the agent list
             // is forgiving, not a confusing "unknown agent ''" error.
-            let agents = parse_contenders(&r.agents)?;
+            let agents = parse_contenders(&r.agents, &r.providers)?;
             anyhow::ensure!(!agents.is_empty(), "no agents specified");
             // Duplicate agent NAMES corrupt everything downstream: two verdicts
             // with the same label, an agent that plays itself in the ratings,
@@ -451,7 +451,8 @@ async fn main() -> Result<()> {
                 if board.is_empty() {
                     println!(
                         "no rated races yet on {repo_key} — run `agon race` a few times \
-                         (custom: agents aren't rated; use claude/codex/ollama:*)"
+                         (needs ≥2 rateable agents: claude/codex/ollama:* or a \
+                         [providers.*] agent; inline custom: agents aren't rated)"
                     );
                 } else {
                     print_leaderboard(&board);
@@ -843,6 +844,25 @@ async fn doctor_command() -> Result<()> {
         is_repo,
         "cd into a git repo (agon races against git history)",
     );
+
+    // Configured providers: is each one's binary on PATH? (The first word of
+    // the command is the executable — a good-enough check for a friendly hint.)
+    let providers = config::providers(&here);
+    if !providers.is_empty() {
+        println!("configured providers:");
+        for (name, def) in &providers {
+            let bin = def
+                .command
+                .split_whitespace()
+                .next()
+                .unwrap_or(&def.command);
+            check(
+                &format!("{name} ({bin})"),
+                has_bin(bin),
+                &format!("install `{bin}` or fix [providers.{name}].command"),
+            );
+        }
+    }
     Ok(())
 }
 
@@ -873,7 +893,7 @@ async fn fix_command(
     preflight_repo(&repo)?;
     // `fix` defaults to 2 rounds (one iteration if the first attempt misses).
     let r = config::resolve(&repo, agents, test_cmd, None, None, rounds.or(Some(2)))?;
-    let agents = parse_contenders(&r.agents)?;
+    let agents = parse_contenders(&r.agents, &r.providers)?;
     ensure_unique_agent_names(&agents)?;
 
     // Probe HEAD to find the failure the agents must fix.
@@ -948,7 +968,7 @@ async fn tdd_command(
     let repo = repo.canonicalize().context("repo path does not exist")?;
     preflight_repo(&repo)?;
     let r = config::resolve(&repo, agents, test_cmd, None, None, Some(1))?;
-    let racers = parse_contenders(&r.agents)?;
+    let racers = parse_contenders(&r.agents, &r.providers)?;
     ensure_unique_agent_names(&racers)?;
 
     // The author writes the tests. Default: claude if present, else the first
@@ -1020,7 +1040,7 @@ async fn bench_command(
     let repo = repo.canonicalize().context("repo path does not exist")?;
     preflight_repo(&repo)?;
     let r = config::resolve(&repo, agents, test_cmd, None, None, Some(1))?;
-    let contenders = parse_contenders(&r.agents)?;
+    let contenders = parse_contenders(&r.agents, &r.providers)?;
     ensure_unique_agent_names(&contenders)?;
     let rateable = rateable_names(&contenders);
 
@@ -1099,7 +1119,7 @@ async fn verify_command(
     let repo = repo.canonicalize().context("repo path does not exist")?;
     preflight_repo(&repo)?;
     let r = config::resolve(&repo, agents, test_cmd, None, None, Some(1))?;
-    let attackers = parse_contenders(&r.agents)?;
+    let attackers = parse_contenders(&r.agents, &r.providers)?;
     ensure_unique_agent_names(&attackers)?;
     let task = match &brief {
         Some(b) => format!("{}\n\nFOCUS: {b}", agon_core::verify::ATTACK_BRIEF),
@@ -1361,21 +1381,27 @@ fn rateable_names(agents: &[Contender]) -> std::collections::HashSet<String> {
 /// syntax `agent@persona` (e.g. `claude@surgical`, `ollama:qwen3.5:9b@bold`).
 /// Custom agents (`custom:name=cmd`) never take a persona — their command may
 /// contain an `@`.
-fn parse_contenders(list: &str) -> Result<Vec<Contender>> {
+fn parse_contenders(
+    list: &str,
+    providers: &std::collections::BTreeMap<String, config::ProviderDef>,
+) -> Result<Vec<Contender>> {
     list.split(',')
         .map(str::trim)
         .filter(|s| !s.is_empty())
-        .map(parse_one_contender)
+        .map(|s| parse_one_contender(s, providers))
         .collect()
 }
 
-fn parse_one_contender(s: &str) -> Result<Contender> {
+fn parse_one_contender(
+    s: &str,
+    providers: &std::collections::BTreeMap<String, config::ProviderDef>,
+) -> Result<Contender> {
     if s.starts_with("custom:") {
         return Ok(Contender::plain(AgentSpec::parse(s)?));
     }
     match s.split_once('@') {
         Some((agent_str, persona_name)) => {
-            let spec = AgentSpec::parse(agent_str)?;
+            let spec = resolve_spec(agent_str, providers)?;
             let persona = agent::builtin_persona(persona_name).with_context(|| {
                 format!(
                     "unknown persona {persona_name:?} — built-in personas: {}",
@@ -1387,8 +1413,32 @@ fn parse_one_contender(s: &str) -> Result<Contender> {
                 persona: Some(persona),
             })
         }
-        None => Ok(Contender::plain(AgentSpec::parse(s)?)),
+        None => Ok(Contender::plain(resolve_spec(s, providers)?)),
     }
+}
+
+/// Resolve a bare agent name to a spec: a config-defined `[providers.<name>]`
+/// wins first (so a user can add gemini/aider/… OR override a built-in), then
+/// the built-ins (claude/codex/ollama:<model>). A totally unknown name gets a
+/// message that points at the provider registry, not a dead end.
+fn resolve_spec(
+    name: &str,
+    providers: &std::collections::BTreeMap<String, config::ProviderDef>,
+) -> Result<AgentSpec> {
+    if let Some(def) = providers.get(name) {
+        return Ok(AgentSpec::Provider {
+            name: name.to_string(),
+            command: def.command.clone(),
+            rateable: def.rateable,
+        });
+    }
+    AgentSpec::parse(name).map_err(|_| {
+        anyhow::anyhow!(
+            "unknown agent {name:?} — built-ins are claude, codex, ollama:<model>; \
+             define any other CLI agent in [providers.{name}] in .agon.toml \
+             (command = \"...\"), or use custom:<name>=<command>"
+        )
+    })
 }
 
 /// Reject two contenders sharing a display name — they'd collide in verdicts,
