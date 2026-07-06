@@ -105,6 +105,14 @@ enum Cmd {
         /// tests are GREEN. A red winner is never auto-applied.
         #[arg(long)]
         apply: bool,
+        /// Safer apply: commit the GREEN winner to a NEW branch (this name)
+        /// instead of your working tree, which is left untouched. Uses a
+        /// throwaway worktree, with a 3-way merge fallback.
+        #[arg(long, value_name = "NAME")]
+        branch: Option<String>,
+        /// After --branch, open a pull request with `gh` (best-effort).
+        #[arg(long, requires = "branch")]
+        pr: bool,
         /// Evolutionary rounds: after a red round, the next generation gets
         /// the best diff so far + the failing test output and must beat it.
         /// Stops early on green or after 2 rounds without progress. 1 = a
@@ -148,6 +156,13 @@ enum Cmd {
         /// Apply the winning patch if GREEN.
         #[arg(long)]
         apply: bool,
+        /// Safer apply: commit the GREEN winner to a NEW branch (this name)
+        /// instead of your working tree. Uses a throwaway worktree + 3-way fallback.
+        #[arg(long, value_name = "NAME")]
+        branch: Option<String>,
+        /// After --branch, open a pull request with `gh` (best-effort).
+        #[arg(long, requires = "branch")]
+        pr: bool,
         /// Machine-readable JSON on stdout.
         #[arg(long)]
         json: bool,
@@ -265,6 +280,8 @@ async fn main() -> Result<()> {
             test_timeout_secs,
             save_patch,
             apply,
+            branch,
+            pr,
             rounds,
             json,
             synthesize,
@@ -328,6 +345,8 @@ async fn main() -> Result<()> {
                     json,
                     apply,
                     auto_apply_green: r.auto_apply_green,
+                    apply_branch: branch,
+                    open_pr: pr,
                     save_patch,
                     synthesize,
                     base: None,
@@ -343,9 +362,14 @@ async fn main() -> Result<()> {
             test_cmd,
             rounds,
             apply,
+            branch,
+            pr,
             json,
         } => {
-            fix_command(hint, repo, agents, test_cmd, rounds, apply, json).await?;
+            fix_command(
+                hint, repo, agents, test_cmd, rounds, apply, branch, pr, json,
+            )
+            .await?;
         }
         Cmd::Tdd {
             task,
@@ -441,6 +465,11 @@ struct HeadlessOpts {
     json: bool,
     apply: bool,
     auto_apply_green: bool,
+    /// Safer apply: commit the GREEN winner to this NEW branch (working tree
+    /// untouched) instead of applying in place. Takes precedence over `apply`.
+    apply_branch: Option<String>,
+    /// After `apply_branch`, open a PR with `gh` (best-effort).
+    open_pr: bool,
     save_patch: Option<PathBuf>,
     synthesize: bool,
     /// Race from this commit instead of HEAD (TDD mode: HEAD + generated tests).
@@ -545,33 +574,46 @@ async fn run_headless(repo: &std::path::Path, cfg: RaceConfig, opts: HeadlessOpt
         )?
     };
 
-    // Apply: ONE atomic `git apply` of the effective patch, and only for a
-    // GREEN, verified, non-empty winner (never a red / empty-suite / diff-less
-    // one). git apply validates the whole patch before touching anything, so
-    // it can't half-apply (tests without implementation).
-    let applied = if opts.apply || opts.auto_apply_green {
-        let winner = best_outcome.winner();
-        let applicable = winner
-            .map(|w| w.score.green && !w.score.empty_suite && !w.patch.is_empty())
-            .unwrap_or(false);
+    // Apply the effective patch, and only for a GREEN, verified, non-empty
+    // winner (never a red / empty-suite / diff-less one). Two destinations:
+    //   --branch NAME  → commit to a fresh branch, working tree untouched
+    //   --apply        → ONE atomic `git apply` into the working tree
+    // A failed apply must NOT abort (the patch is saved, and --json still has to
+    // print its report), so every path warns and carries on rather than `?`-ing.
+    let winner = best_outcome.winner();
+    let applicable = winner
+        .map(|w| w.score.green && !w.score.empty_suite && !w.patch.is_empty())
+        .unwrap_or(false);
+    // Shared "why not applied" note for a non-green / empty-suite winner. Says
+    // "apply", not "--apply": this path is also reached via config green-only.
+    let warn_skip = |verb: &str| {
+        if let Some(w) = winner {
+            if !w.score.green {
+                eprintln!("{verb} skipped: the winner's tests are RED — review manually");
+            } else if w.score.empty_suite {
+                eprintln!("{verb} skipped: GREEN but 0 tests ran (empty suite) — nothing verified");
+            }
+        }
+    };
+    let cheat_warn = |w: &agon_core::race::Verdict| {
+        // Anti-cheat heads-up: this green touched the tests, so it may have gamed
+        // the judge rather than fixed the code.
+        if w.score.modified_tests {
+            eprintln!(
+                "⚠ {}'s winning patch MODIFIED TEST FILES — a green here may be the agent \
+                 editing the tests, not fixing the code. Review it.",
+                w.agent
+            );
+        }
+    };
+
+    let applied = if let Some(branch) = &opts.apply_branch {
         match (applicable, &effective_patch, winner) {
             (true, Some(patch), Some(w)) => {
-                // A failed apply (e.g. a dirty tree) must NOT abort: the winning
-                // patch is already saved, and in --json mode the report block
-                // below still has to print. So warn and carry on with no
-                // `applied` rather than `?`-ing out.
-                match git_apply_stdin(repo, patch) {
+                cheat_warn(w);
+                match apply_to_branch(repo, branch, patch, &w.agent, &opts.task, opts.open_pr) {
                     Ok(()) => {
-                        // Anti-cheat heads-up: this green touched the tests, so
-                        // it may have gamed the judge rather than fixed the code.
-                        if w.score.modified_tests {
-                            eprintln!(
-                                "⚠ {}'s winning patch MODIFIED TEST FILES — a green here may be \
-                                 the agent editing the tests, not fixing the code. Review it.",
-                                w.agent
-                            );
-                        }
-                        let msg = format!("applied {}'s patch to {}", w.agent, repo.display());
+                        let msg = format!("committed {}'s patch to new branch {branch}", w.agent);
                         if opts.json {
                             eprintln!("{msg}");
                         } else {
@@ -580,25 +622,38 @@ async fn run_headless(repo: &std::path::Path, cfg: RaceConfig, opts: HeadlessOpt
                         Some(w.agent.clone())
                     }
                     Err(e) => {
-                        eprintln!(
-                            "apply skipped: {e:#} — the winning patch is saved; apply it manually"
-                        );
+                        eprintln!("branch apply skipped: {e:#} — the winning patch is saved");
                         None
                     }
                 }
             }
             _ => {
-                // "apply", not "--apply": this path is also reached via the
-                // config apply=\"green-only\" setting, where no flag was passed.
-                if let Some(w) = winner {
-                    if !w.score.green {
-                        eprintln!("apply skipped: the winner's tests are RED — review manually");
-                    } else if w.score.empty_suite {
-                        eprintln!(
-                            "apply skipped: GREEN but 0 tests ran (empty suite) — nothing verified"
-                        );
+                warn_skip("branch apply");
+                None
+            }
+        }
+    } else if opts.apply || opts.auto_apply_green {
+        match (applicable, &effective_patch, winner) {
+            (true, Some(patch), Some(w)) => match git_apply_stdin(repo, patch) {
+                Ok(()) => {
+                    cheat_warn(w);
+                    let msg = format!("applied {}'s patch to {}", w.agent, repo.display());
+                    if opts.json {
+                        eprintln!("{msg}");
+                    } else {
+                        println!("{msg}");
                     }
+                    Some(w.agent.clone())
                 }
+                Err(e) => {
+                    eprintln!(
+                        "apply skipped: {e:#} — the winning patch is saved; apply it manually"
+                    );
+                    None
+                }
+            },
+            _ => {
+                warn_skip("apply");
                 None
             }
         }
@@ -759,6 +814,7 @@ async fn reqwest_get_ok(url: &str) -> bool {
 
 /// `agon fix` — the zero-config daily driver. Detects the failing test command,
 /// captures the failure, turns it into a task, and races agents to fix it.
+#[allow(clippy::too_many_arguments)]
 async fn fix_command(
     hint: Option<String>,
     repo: PathBuf,
@@ -766,6 +822,8 @@ async fn fix_command(
     test_cmd: Option<String>,
     rounds: Option<u32>,
     apply: bool,
+    branch: Option<String>,
+    pr: bool,
     json: bool,
 ) -> Result<()> {
     let repo = repo.canonicalize().context("repo path does not exist")?;
@@ -820,6 +878,8 @@ async fn fix_command(
             json,
             apply,
             auto_apply_green: r.auto_apply_green,
+            apply_branch: branch,
+            open_pr: pr,
             save_patch: None,
             synthesize: false,
             base: None,
@@ -892,6 +952,8 @@ async fn tdd_command(
             json,
             apply,
             auto_apply_green: false,
+            apply_branch: None,
+            open_pr: false,
             save_patch: None,
             synthesize: false,
             base: Some(scaffold.tests_base),
@@ -1453,14 +1515,21 @@ fn report(
 /// file — so a concurrent race that overwrote the shared file can't make us
 /// apply someone else's patch (the verified TOCTOU).
 ///
-/// Feed a patch to `git apply` over stdin. Shared by --apply and the TUI.
-pub(crate) fn git_apply_stdin(repo: &std::path::Path, patch: &str) -> Result<()> {
+/// Feed a patch to `git apply` over stdin, into `dir`. `three_way` adds
+/// `--3way`, which uses the blob hashes in the diff to do a real merge when the
+/// context has drifted (the diff itself must carry `index` lines — ours do).
+fn run_git_apply(dir: &std::path::Path, patch: &str, three_way: bool) -> Result<()> {
     use std::io::Write;
     use std::process::Stdio;
 
+    let mut args = vec!["apply"];
+    if three_way {
+        args.push("--3way");
+    }
+    args.push("-");
     let mut child = std::process::Command::new("git")
-        .current_dir(repo)
-        .args(["apply", "-"])
+        .current_dir(dir)
+        .args(&args)
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
@@ -1481,6 +1550,162 @@ pub(crate) fn git_apply_stdin(repo: &std::path::Path, patch: &str) -> Result<()>
         String::from_utf8_lossy(&out.stderr).trim()
     );
     Ok(())
+}
+
+/// Feed a patch to `git apply` over stdin (strict, into the working tree).
+/// Shared by --apply and the TUI. No 3-way here: a conflicted 3-way merge would
+/// leave conflict markers in the user's live files, so a clean fail (the patch
+/// is saved) is safer. The isolated branch flow does use 3-way.
+pub(crate) fn git_apply_stdin(repo: &std::path::Path, patch: &str) -> Result<()> {
+    run_git_apply(repo, patch, false)
+}
+
+/// Safer apply: commit `patch` to a NEW branch off HEAD, leaving the working
+/// tree and current branch untouched. Uses a throwaway git worktree (so the
+/// user's checkout is never disturbed); the branch persists after the worktree
+/// is removed. Tries a strict apply, then a 3-way merge. Optionally opens a PR.
+fn apply_to_branch(
+    repo: &std::path::Path,
+    branch: &str,
+    patch: &str,
+    agent: &str,
+    task: &str,
+    open_pr: bool,
+) -> Result<()> {
+    let git = |dir: &std::path::Path, args: &[&str]| -> Result<std::process::Output> {
+        std::process::Command::new("git")
+            .current_dir(dir)
+            .args(args)
+            .output()
+            .context("failed to run git")
+    };
+
+    // Refuse to reuse an existing branch — we must never move someone's ref.
+    let exists = git(
+        repo,
+        &[
+            "show-ref",
+            "--verify",
+            "--quiet",
+            &format!("refs/heads/{branch}"),
+        ],
+    )?;
+    anyhow::ensure!(
+        !exists.status.success(),
+        "branch {branch:?} already exists — pick another name"
+    );
+
+    // Throwaway worktree on the new branch. `git worktree add -b` creates the
+    // branch AND checks it out there in one step, off the current HEAD.
+    let wt = std::env::temp_dir().join(format!(
+        "agon-branch-{}-{}",
+        std::process::id(),
+        branch.replace('/', "_")
+    ));
+    let add = git(
+        repo,
+        &[
+            "worktree",
+            "add",
+            "-b",
+            branch,
+            &wt.to_string_lossy(),
+            "HEAD",
+        ],
+    )?;
+    anyhow::ensure!(
+        add.status.success(),
+        "could not create worktree/branch: {}",
+        String::from_utf8_lossy(&add.stderr).trim()
+    );
+
+    // Everything from here must clean up the worktree, even on error — hence the
+    // closure + explicit remove afterwards.
+    let build = || -> Result<()> {
+        if run_git_apply(&wt, patch, false).is_err() {
+            run_git_apply(&wt, patch, true)
+                .context("patch did not apply cleanly, even with a 3-way merge")?;
+        }
+        let add = git(&wt, &["add", "-A"])?;
+        anyhow::ensure!(add.status.success(), "git add failed in the new worktree");
+        let msg = format!(
+            "agon: apply {agent}'s winning patch\n\nTask: {}",
+            task.lines().next().unwrap_or(task)
+        );
+        let commit = git(
+            &wt,
+            &[
+                "-c",
+                "user.email=agon@local",
+                "-c",
+                "user.name=agon",
+                "commit",
+                "-q",
+                "-m",
+                &msg,
+            ],
+        )?;
+        anyhow::ensure!(
+            commit.status.success(),
+            "git commit failed: {}",
+            String::from_utf8_lossy(&commit.stderr).trim()
+        );
+        Ok(())
+    };
+    let result = build();
+
+    // Remove the worktree (the branch it created stays in the repo).
+    let _ = git(
+        repo,
+        &["worktree", "remove", "--force", &wt.to_string_lossy()],
+    );
+    result?;
+
+    if open_pr {
+        // Best-effort: needs `gh` authenticated and a pushed branch. We push the
+        // branch first, then open the PR; a failure here is a warning, not fatal.
+        match open_pull_request(repo, branch, agent) {
+            Ok(url) if !url.is_empty() => println!("opened PR: {url}"),
+            Ok(_) => {}
+            Err(e) => eprintln!("(PR not opened: {e:#} — the branch {branch} is ready to push)"),
+        }
+    }
+    Ok(())
+}
+
+/// Push `branch` and open a PR with the GitHub CLI. Best-effort.
+fn open_pull_request(repo: &std::path::Path, branch: &str, agent: &str) -> Result<String> {
+    let git = std::process::Command::new("git")
+        .current_dir(repo)
+        .args(["push", "-u", "origin", branch])
+        .output()
+        .context("failed to run git push")?;
+    anyhow::ensure!(
+        git.status.success(),
+        "git push failed: {}",
+        String::from_utf8_lossy(&git.stderr).trim()
+    );
+    let title = format!("agon: {agent}'s fix");
+    let out = std::process::Command::new("gh")
+        .current_dir(repo)
+        .args([
+            "pr",
+            "create",
+            "--head",
+            branch,
+            "--title",
+            &title,
+            "--body",
+            "Opened by `agon` — the winning patch from an agent race. Review before merging.",
+        ])
+        .output()
+        .context("failed to run `gh` (is the GitHub CLI installed?)")?;
+    anyhow::ensure!(
+        out.status.success(),
+        "gh pr create failed: {}",
+        String::from_utf8_lossy(&out.stderr).trim()
+    );
+    Ok(String::from_utf8_lossy(&out.stdout).trim().to_string())
 }
 
 /// `~/.agon/patches/winner-<secs>-<pid>.patch` — unique per run.
