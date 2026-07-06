@@ -6,6 +6,7 @@
 
 mod config;
 mod history;
+mod mcp;
 mod tui;
 
 /// Minimal ANSI coloring for the plain (non-TUI) output. Respects `NO_COLOR`
@@ -238,6 +239,10 @@ enum Cmd {
     },
     /// Preflight check: is git/ollama/claude/codex available and this repo raceable?
     Doctor,
+    /// Run as an MCP server over stdio: expose the agon commands (race, fix,
+    /// tdd, verify, bench, leaderboard, doctor) as tools any MCP client can
+    /// call. Point your client at `agon mcp`.
+    Mcp,
     /// Zero-setup proof the whole machine works: builds a throwaway repo with
     /// a failing check and races three scripted agents on it.
     DemoRace,
@@ -416,6 +421,7 @@ async fn main() -> Result<()> {
         }
         Cmd::Clean { repo } => clean_command(&repo).await?,
         Cmd::Doctor => doctor_command().await?,
+        Cmd::Mcp => mcp::serve().await?,
         Cmd::DemoRace => demo_race().await?,
         Cmd::DemoWorktrees => demo_worktrees().await?,
     }

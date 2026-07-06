@@ -157,6 +157,14 @@ The engine is the same race + deterministic judge; the framing changes:
   you pick* (applying a RED contender warns loudly and asks twice).
 - **`/agon` Claude Code skill** — talk to your races conversationally; the
   conversation carries context between rounds.
+- **MCP server** — `agon mcp` speaks the Model Context Protocol over stdio, so
+  any MCP client (Claude Desktop, etc.) can drive races as tools (`agon_race`,
+  `agon_fix`, `agon_tdd`, `agon_verify`, `agon_bench`, `agon_leaderboard`,
+  `agon_doctor`). Point your client at it:
+
+  ```json
+  { "mcpServers": { "agon": { "command": "agon", "args": ["mcp"] } } }
+  ```
 
 ## Config
 
