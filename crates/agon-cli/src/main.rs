@@ -267,6 +267,13 @@ enum Cmd {
     /// tdd, verify, bench, leaderboard, doctor) as tools any MCP client can
     /// call. Point your client at `agon mcp`.
     Mcp,
+    /// Print a shell completion script to stdout, e.g. `agon completions zsh`.
+    Completions {
+        /// bash | zsh | fish | powershell | elvish
+        shell: clap_complete::Shell,
+    },
+    /// Print a man page (roff) to stdout: `agon man > agon.1`.
+    Man,
     /// Zero-setup proof the whole machine works: builds a throwaway repo with
     /// a failing check and races three scripted agents on it.
     DemoRace,
@@ -463,6 +470,14 @@ async fn main() -> Result<()> {
         Cmd::Clean { repo } => clean_command(&repo).await?,
         Cmd::Doctor => doctor_command().await?,
         Cmd::Mcp => mcp::serve().await?,
+        Cmd::Completions { shell } => {
+            use clap::CommandFactory;
+            clap_complete::generate(shell, &mut Cli::command(), "agon", &mut std::io::stdout());
+        }
+        Cmd::Man => {
+            use clap::CommandFactory;
+            clap_mangen::Man::new(Cli::command()).render(&mut std::io::stdout())?;
+        }
         Cmd::DemoRace => demo_race().await?,
         Cmd::DemoWorktrees => demo_worktrees().await?,
     }

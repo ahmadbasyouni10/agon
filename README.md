@@ -56,10 +56,21 @@ does: **which model actually wins on *your* codebase.**
 ## Install & first run
 
 ```sh
-cargo install --git https://github.com/ahmadbasyouni10/agon agon-cli
+# any one of:
+cargo install --git https://github.com/ahmadbasyouni10/agon agon-cli   # from source
+cargo binstall agon-cli                                                # prebuilt binary (no compile)
+brew install ahmadbasyouni10/agon/agon                                 # macOS/Linux via Homebrew
+
 cd your-project
 agon doctor                              # check git/claude/ollama are ready
 agon fix                                 # zero-config: fix whatever's failing
+```
+
+Shell completions and a man page ship with the binary:
+
+```sh
+agon completions zsh > "${fpath[1]}/_agon"   # (bash|zsh|fish|powershell|elvish)
+agon man > /usr/local/share/man/man1/agon.1
 ```
 
 Zero-setup proof it works (no AI calls, ~5 seconds): `agon demo-race`.
