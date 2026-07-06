@@ -7,13 +7,18 @@
 //! reuses every bit of the CLI's config resolution, judging, and apply logic
 //! instead of duplicating it — and it stays in sync as the commands evolve.
 
+use std::collections::HashMap;
+use std::process::Stdio;
 use std::sync::Arc;
 
 use anyhow::{bail, Context, Result};
 use serde_json::{json, Value};
-use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader, Stdout};
 use tokio::sync::Mutex;
-use tokio::task::JoinSet;
+use tokio::task::{AbortHandle, JoinSet};
+
+/// A locked stdout shared across concurrent message handlers.
+type SharedOut = Arc<Mutex<Stdout>>;
 
 /// MCP protocol version we answer with by default (our latest).
 const PROTOCOL_VERSION: &str = "2025-06-18";
@@ -31,37 +36,114 @@ pub async fn serve() -> Result<()> {
 
     let mut lines = BufReader::new(tokio::io::stdin()).lines();
     // Each message is handled on its own task so a long tools/call (a
-    // multi-minute race) doesn't stall the read loop — pings and further
-    // requests are still answered while it runs. A shared, locked writer keeps
-    // the interleaved responses from tearing each other on stdout; JSON-RPC
-    // matches replies to requests by id, so out-of-order delivery is fine.
-    let stdout = Arc::new(Mutex::new(tokio::io::stdout()));
+    // multi-minute race) doesn't stall the read loop — pings, further requests,
+    // and cancellations are still handled while it runs. A shared, locked writer
+    // keeps the interleaved responses from tearing each other on stdout;
+    // JSON-RPC matches replies to requests by id, so out-of-order is fine.
+    let stdout: SharedOut = Arc::new(Mutex::new(tokio::io::stdout()));
+    // In-flight tools/call tasks keyed by request id, so notifications/cancelled
+    // can abort one. Aborting drops its Child, which is kill_on_drop, so the
+    // `agon` subprocess dies at once — stopping the race and freeing its slot.
+    let inflight: Arc<Mutex<HashMap<String, AbortHandle>>> = Arc::new(Mutex::new(HashMap::new()));
     let mut tasks = JoinSet::new();
     while let Some(line) = lines.next_line().await.context("reading stdin")? {
         let line = line.trim().to_string();
         if line.is_empty() {
             continue;
         }
-        let stdout = stdout.clone();
-        tasks.spawn(async move {
-            let response = match serde_json::from_str::<Value>(&line) {
-                Ok(req) => dispatch(req).await,
-                Err(e) => Some(error(Value::Null, -32700, &format!("parse error: {e}"))),
-            };
-            // A notification (no id) yields no response — never write one back.
-            if let Some(resp) = response {
-                if let Ok(mut buf) = serde_json::to_string(&resp) {
-                    buf.push('\n');
-                    let mut out = stdout.lock().await;
-                    let _ = out.write_all(buf.as_bytes()).await;
-                    let _ = out.flush().await;
+        let req: Value = match serde_json::from_str(&line) {
+            Ok(r) => r,
+            Err(e) => {
+                write_message(
+                    &stdout,
+                    &error(Value::Null, -32700, &format!("parse error: {e}")),
+                )
+                .await;
+                continue;
+            }
+        };
+        let method = req.get("method").and_then(Value::as_str).unwrap_or("");
+
+        // Cancellation is handled inline (it must not queue behind a running
+        // call): abort the tracked task for that request id.
+        if method == "notifications/cancelled" {
+            if let Some(rid) = req.get("params").and_then(|p| p.get("requestId")) {
+                if let Some(handle) = inflight.lock().await.remove(&rid.to_string()) {
+                    handle.abort();
                 }
             }
-        });
+            continue;
+        }
+
+        let stdout = stdout.clone();
+        if method == "tools/call" {
+            let id_key = req.get("id").map(|i| i.to_string());
+            let inflight2 = inflight.clone();
+            let untrack = id_key.clone();
+            let handle = tasks.spawn(async move {
+                handle_tool_call(req, &stdout).await;
+                if let Some(k) = untrack {
+                    inflight2.lock().await.remove(&k);
+                }
+            });
+            if let Some(k) = id_key {
+                inflight.lock().await.insert(k, handle);
+            }
+        } else {
+            tasks.spawn(async move {
+                if let Some(resp) = dispatch(req).await {
+                    write_message(&stdout, &resp).await;
+                }
+            });
+        }
     }
     // Let any in-flight tool calls finish before we exit.
     while tasks.join_next().await.is_some() {}
     Ok(())
+}
+
+/// Serialize one JSON-RPC message and write it as a line under the stdout lock.
+async fn write_message(stdout: &SharedOut, msg: &Value) {
+    if let Ok(mut buf) = serde_json::to_string(msg) {
+        buf.push('\n');
+        let mut out = stdout.lock().await;
+        let _ = out.write_all(buf.as_bytes()).await;
+        let _ = out.flush().await;
+    }
+}
+
+/// Handle a tools/call: run the tool, streaming the subprocess's stderr as MCP
+/// progress notifications (when the client passed a progressToken), then write
+/// the final result.
+async fn handle_tool_call(req: Value, stdout: &SharedOut) {
+    let Some(id) = req.get("id").cloned() else {
+        return; // a tools/call with no id is malformed; nothing to answer.
+    };
+    let params = req.get("params").cloned().unwrap_or(Value::Null);
+    let name = params
+        .get("name")
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .to_string();
+    let args = params
+        .get("arguments")
+        .cloned()
+        .unwrap_or_else(|| json!({}));
+    let progress_token = params
+        .get("_meta")
+        .and_then(|m| m.get("progressToken"))
+        .cloned();
+
+    // A tool failure is reported IN the result (isError: true), not as a
+    // JSON-RPC protocol error — the MCP convention, so the model sees it.
+    let response = match run_tool(&name, &args, progress_token.as_ref(), stdout).await {
+        Ok(text) => success(id, json!({ "content": [text_block(&text)] })),
+        Err(e) => success(
+            id,
+            json!({ "content": [text_block(&format!("{e:#}"))], "isError": true }),
+        ),
+    };
+    write_message(stdout, &response).await;
 }
 
 /// Route one JSON-RPC message to a response, or `None` for a notification.
@@ -101,26 +183,10 @@ async fn dispatch(req: Value) -> Option<Value> {
         }
         "ping" => id.map(|id| success(id, json!({}))),
         "tools/list" => id.map(|id| success(id, json!({ "tools": tool_list() }))),
-        "tools/call" => {
-            let id = id?;
-            let params = req.get("params").cloned().unwrap_or(Value::Null);
-            let name = params.get("name").and_then(Value::as_str).unwrap_or("");
-            let empty = json!({});
-            let args = params.get("arguments").unwrap_or(&empty);
-            // A tool failure is reported IN the result (isError: true), not as a
-            // JSON-RPC protocol error — that's the MCP convention, so the model
-            // sees the message instead of the call just vanishing.
-            Some(match run_tool(name, args).await {
-                Ok(text) => success(id, json!({ "content": [text_block(&text)] })),
-                Err(e) => success(
-                    id,
-                    json!({ "content": [text_block(&format!("{e:#}"))], "isError": true }),
-                ),
-            })
-        }
-        // Notifications (initialized, cancelled, …) and unknown methods: reply
-        // with an error only if it was a request (had an id); stay silent on
-        // notifications.
+        // tools/call is handled by handle_tool_call (it streams progress), and
+        // notifications/cancelled inline in serve — neither reaches here.
+        // Notifications and unknown methods: reply with an error only if it was
+        // a request (had an id); stay silent on notifications.
         _ => id.map(|id| error(id, -32601, &format!("method not found: {method}"))),
     }
 }
@@ -153,10 +219,24 @@ fn tool_list() -> Vec<Value> {
             "description": "Shell command the judge runs in each worktree (default: from .agon.toml or auto-detected)"
         })
     };
+    // MCP tool annotations, so a client can reason about a tool before calling.
+    // readOnlyHint = no side effects. openWorldHint = touches things outside a
+    // closed system (spawns agents, network, runs the repo's tests).
+    // destructiveHint stays false everywhere: agon writes patches and derived
+    // ratings, it never destroys the user's code.
+    let anno = |read_only: bool, open_world: bool| {
+        json!({
+            "readOnlyHint": read_only,
+            "destructiveHint": false,
+            "idempotentHint": read_only,
+            "openWorldHint": open_world,
+        })
+    };
     vec![
         json!({
             "name": "agon_race",
             "description": "Race AI coding agents on one task in a git repo; the repo's real test suite picks the winner. Returns the ranked verdict as JSON.",
+            "annotations": anno(false, true),
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -172,6 +252,7 @@ fn tool_list() -> Vec<Value> {
         json!({
             "name": "agon_fix",
             "description": "Zero-config: run the repo's tests, capture the failure, and race agents to fix it. Returns the verdict as JSON.",
+            "annotations": anno(false, true),
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -185,6 +266,7 @@ fn tool_list() -> Vec<Value> {
         json!({
             "name": "agon_tdd",
             "description": "Greenfield: one agent writes failing acceptance tests first, then agents race to pass them. For \"build me X\" tasks with no tests yet. Returns JSON.",
+            "annotations": anno(false, true),
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -199,6 +281,7 @@ fn tool_list() -> Vec<Value> {
         json!({
             "name": "agon_verify",
             "description": "Red-team: agents compete to BREAK the code by adding a test that fails against it. Answers \"is this actually robust?\". Returns JSON.",
+            "annotations": anno(false, true),
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -212,6 +295,7 @@ fn tool_list() -> Vec<Value> {
         json!({
             "name": "agon_bench",
             "description": "Benchmark agents across a gauntlet of tasks (one per line in a file) on THIS repo; updates the leaderboard. Returns the report as JSON.",
+            "annotations": anno(false, true),
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -226,6 +310,7 @@ fn tool_list() -> Vec<Value> {
         json!({
             "name": "agon_leaderboard",
             "description": "Show the per-repo skill ratings — which model actually wins on this codebase.",
+            "annotations": anno(true, false),
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -237,14 +322,20 @@ fn tool_list() -> Vec<Value> {
         json!({
             "name": "agon_doctor",
             "description": "Preflight check: is git/claude/codex/ollama installed and ready?",
+            "annotations": anno(true, true),
             "inputSchema": { "type": "object", "properties": {} }
         }),
     ]
 }
 
-async fn run_tool(name: &str, args: &Value) -> Result<String> {
+async fn run_tool(
+    name: &str,
+    args: &Value,
+    progress_token: Option<&Value>,
+    stdout: &SharedOut,
+) -> Result<String> {
     let argv = tool_argv(name, args)?;
-    run_self(&argv).await
+    run_self(&argv, progress_token, stdout).await
 }
 
 /// Map a tool name + arguments to the `agon` subcommand argv. Pure and
@@ -336,18 +427,63 @@ fn push_flag(v: &mut Vec<String>, flag: &str, args: &Value, key: &str) {
     }
 }
 
-async fn run_self(args: &[String]) -> Result<String> {
+/// Run this same binary as a subprocess and return its stdout (the tool's JSON).
+///
+/// The child's stdout is drained on its own task so a full pipe can't deadlock,
+/// while its stderr (where agon prints live progress) is read line-by-line and
+/// forwarded as MCP `notifications/progress` when the caller passed a token.
+/// `kill_on_drop` means an aborted call (cancellation) kills the subprocess.
+async fn run_self(
+    args: &[String],
+    progress_token: Option<&Value>,
+    stdout: &SharedOut,
+) -> Result<String> {
     let exe = std::env::current_exe().context("cannot locate the agon binary")?;
-    let out = tokio::process::Command::new(&exe)
+    let mut child = tokio::process::Command::new(&exe)
         .args(args)
-        .output()
-        .await
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .kill_on_drop(true)
+        .spawn()
         .with_context(|| format!("failed to run agon {}", args.join(" ")))?;
-    if out.status.success() {
-        Ok(String::from_utf8_lossy(&out.stdout).into_owned())
+
+    // Drain stdout concurrently into a buffer (never block the child on a full
+    // pipe while we're reading stderr).
+    let mut child_out = child.stdout.take().expect("piped stdout");
+    let out_task = tokio::spawn(async move {
+        let mut buf = Vec::new();
+        let _ = child_out.read_to_end(&mut buf).await;
+        buf
+    });
+
+    // Forward stderr lines as progress. Always drain it (even with no token) so
+    // the child can't block writing to a full stderr pipe.
+    if let Some(child_err) = child.stderr.take() {
+        let mut lines = BufReader::new(child_err).lines();
+        let mut step: u64 = 0;
+        while let Ok(Some(line)) = lines.next_line().await {
+            if let Some(token) = progress_token {
+                step += 1;
+                let note = json!({
+                    "jsonrpc": "2.0",
+                    "method": "notifications/progress",
+                    "params": { "progressToken": token, "progress": step, "message": line },
+                });
+                write_message(stdout, &note).await;
+            }
+        }
+    }
+
+    let status = child
+        .wait()
+        .await
+        .context("waiting for the agon subprocess")?;
+    let out = out_task.await.unwrap_or_default();
+    if status.success() {
+        Ok(String::from_utf8_lossy(&out).into_owned())
     } else {
-        let stderr = String::from_utf8_lossy(&out.stderr);
-        bail!("agon {} failed: {}", args.join(" "), stderr.trim());
+        bail!("agon {} failed (exit {})", args.join(" "), status);
     }
 }
 
