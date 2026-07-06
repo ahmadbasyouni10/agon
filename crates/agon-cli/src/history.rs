@@ -52,7 +52,12 @@ pub fn append(
                 explanation: &v.explanation,
             })
             .collect(),
-        winner_green: outcome.winner().map(|w| w.score.green).unwrap_or(false),
+        // "verified green" everywhere else means green AND a non-empty suite;
+        // a 0-tests-ran pass verified nothing, so don't log it as a real green.
+        winner_green: outcome
+            .winner()
+            .map(|w| w.score.green && !w.score.empty_suite)
+            .unwrap_or(false),
     };
 
     let path = history_path()?;

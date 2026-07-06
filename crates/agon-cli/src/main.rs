@@ -381,14 +381,18 @@ async fn main() -> Result<()> {
             let mut store = agon_core::ratings::Store::load(&path)?;
             let repo_key = repo_key(&repo);
             if reset {
+                // Persist FIRST, then report success — reset*() only mutates the
+                // in-memory store, so announcing before save() would lie if the
+                // save failed and the ratings file still held the old data.
                 if all {
                     store.reset_all();
+                    store.save(&path)?;
                     println!("cleared every repo's leaderboard");
                 } else {
                     store.reset(&repo_key);
+                    store.save(&path)?;
                     println!("cleared the leaderboard for {repo_key}");
                 }
-                store.save(&path)?;
             } else if all {
                 let repos = store.repo_keys();
                 if repos.is_empty() {
@@ -552,22 +556,37 @@ async fn run_headless(repo: &std::path::Path, cfg: RaceConfig, opts: HeadlessOpt
             .unwrap_or(false);
         match (applicable, &effective_patch, winner) {
             (true, Some(patch), Some(w)) => {
-                git_apply_stdin(repo, patch)?;
-                let msg = format!("applied {}'s patch to {}", w.agent, repo.display());
-                if opts.json {
-                    eprintln!("{msg}");
-                } else {
-                    println!("{msg}");
+                // A failed apply (e.g. a dirty tree) must NOT abort: the winning
+                // patch is already saved, and in --json mode the report block
+                // below still has to print. So warn and carry on with no
+                // `applied` rather than `?`-ing out.
+                match git_apply_stdin(repo, patch) {
+                    Ok(()) => {
+                        let msg = format!("applied {}'s patch to {}", w.agent, repo.display());
+                        if opts.json {
+                            eprintln!("{msg}");
+                        } else {
+                            println!("{msg}");
+                        }
+                        Some(w.agent.clone())
+                    }
+                    Err(e) => {
+                        eprintln!(
+                            "apply skipped: {e:#} — the winning patch is saved; apply it manually"
+                        );
+                        None
+                    }
                 }
-                Some(w.agent.clone())
             }
             _ => {
+                // "apply", not "--apply": this path is also reached via the
+                // config apply=\"green-only\" setting, where no flag was passed.
                 if let Some(w) = winner {
                     if !w.score.green {
-                        eprintln!("--apply skipped: the winner's tests are RED — review manually");
+                        eprintln!("apply skipped: the winner's tests are RED — review manually");
                     } else if w.score.empty_suite {
                         eprintln!(
-                            "--apply skipped: GREEN but 0 tests ran (empty suite) — nothing verified"
+                            "apply skipped: GREEN but 0 tests ran (empty suite) — nothing verified"
                         );
                     }
                 }
@@ -995,6 +1014,7 @@ async fn verify_command(
         struct J<'a> {
             baseline_green: bool,
             survivors: usize,
+            no_shows: usize,
             breakers: &'a [agon_core::race::Verdict],
         }
         println!(
@@ -1002,6 +1022,7 @@ async fn verify_command(
             serde_json::to_string_pretty(&J {
                 baseline_green: report.baseline_green,
                 survivors: report.survivors,
+                no_shows: report.no_shows,
                 breakers: &report.breakers,
             })?
         );
@@ -1010,10 +1031,23 @@ async fn verify_command(
 
     println!("\n=== RED-TEAM RESULT ===");
     if report.breakers.is_empty() {
-        println!(
-            "✓ your code held up — none of the {} agent(s) found a failing case",
-            report.survivors
-        );
+        if report.survivors == 0 {
+            // Nobody actually tested the code — don't pass that off as robustness.
+            println!(
+                "⚠ no verdict — all {} attacker(s) crashed or timed out before testing anything",
+                report.no_shows
+            );
+        } else {
+            let crashed = if report.no_shows > 0 {
+                format!(" ({} crashed before testing)", report.no_shows)
+            } else {
+                String::new()
+            };
+            println!(
+                "✓ your code held up — none of the {} agent(s) that ran found a failing case{crashed}",
+                report.survivors
+            );
+        }
     } else {
         println!(
             "🔴 {} agent(s) broke it ({} held up). Cleanest exploit — {}:",
