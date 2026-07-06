@@ -286,8 +286,7 @@ async fn run_cli(
             }
             Ok((AttemptOutcome::TimedOut, String::new()))
         }
-        Ok(output) => {
-            let output = output.context("failed waiting for the agent process")?;
+        Ok(Ok(output)) => {
             let mut combined = String::from_utf8_lossy(&output.stdout).into_owned();
             combined.push_str(&String::from_utf8_lossy(&output.stderr));
             let tail = tail_of(&combined, 2000);
@@ -301,6 +300,22 @@ async fn run_cli(
                     tail,
                 ))
             }
+        }
+        // The wait itself failed (rare I/O error). Do NOT `?` out here — that
+        // would return before the unregister below and leak this pgid in the
+        // Ctrl-C reaper registry, where after PID reuse reap_all could SIGKILL
+        // an innocent process. Kill the group defensively and report a failed
+        // attempt (last place), same as any other agent infra failure.
+        Ok(Err(e)) => {
+            if let Some(pgid) = pgid {
+                kill_process_group(pgid);
+            }
+            Ok((
+                AttemptOutcome::Failed {
+                    reason: format!("failed waiting for the agent process: {e}"),
+                },
+                String::new(),
+            ))
         }
     };
     // The group is reaped (finished or killed) — forget it either way.
