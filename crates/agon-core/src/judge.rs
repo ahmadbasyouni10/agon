@@ -21,7 +21,8 @@ pub struct TestReport {
     /// test runner, even ones we can't parse.
     pub exit_ok: bool,
     /// Parsed `(passed, failed)` counts when the output format is one we
-    /// understand (currently cargo; other runners fall back to the exit code).
+    /// understand (cargo, jest/mocha, go, JUnit XML); unrecognized runners fall
+    /// back to the exit code alone. See `parse_test_counts`.
     pub counts: Option<(u32, u32)>,
     /// Last chunk of output — the evidence quoted in verdicts and (in multi-round mode)
     /// fed back into the next generation's prompts.
@@ -89,10 +90,24 @@ pub async fn run_tests(test_cmd: &str, workdir: &Path, timeout: Duration) -> Res
 
     Ok(TestReport {
         exit_ok: output.status.success(),
-        counts: parse_cargo_counts(&combined),
+        counts: parse_test_counts(&combined),
         tail: crate::agent::tail_of(&combined, 2000),
         duration: started.elapsed(),
     })
+}
+
+/// Parse `(passed, failed)` from a test run, trying each known runner format in
+/// turn. `None` if we recognize none — the judge then falls back to the exit
+/// code alone, which still works for any runner. Richer counts unlock the
+/// "more passes / fewer failures" tie-breakers, so it's worth understanding the
+/// common ecosystems.
+pub fn parse_test_counts(output: &str) -> Option<(u32, u32)> {
+    parse_cargo_counts(output)
+        // pytest (`===== 3 passed, 1 failed =====`) chains in HERE once
+        // Exercise 1 (parse_pytest_counts) is implemented and moved into judge.
+        .or_else(|| parse_jest_counts(output))
+        .or_else(|| parse_go_counts(output))
+        .or_else(|| parse_junit_counts(output))
 }
 
 /// Pull `(passed, failed)` totals out of `cargo test` output.
@@ -130,6 +145,83 @@ fn labeled_count(s: &str, label: &str) -> Option<u32> {
         let name = pair[1].trim_end_matches([';', '.', ',']);
         (name == label).then(|| value.parse().ok()).flatten()
     })
+}
+
+/// jest (`Tests: 1 failed, 12 passed, 13 total`) and mocha (`12 passing` /
+/// `2 failing`). Both put the number right before the label, so the same
+/// token scan as cargo works — just different label words.
+fn parse_jest_counts(output: &str) -> Option<(u32, u32)> {
+    for line in output.lines() {
+        if let Some(rest) = line.trim().strip_prefix("Tests:") {
+            let (passed, failed) = (labeled_count(rest, "passed"), labeled_count(rest, "failed"));
+            if passed.is_some() || failed.is_some() {
+                return Some((passed.unwrap_or(0), failed.unwrap_or(0)));
+            }
+        }
+    }
+    let passing = output
+        .lines()
+        .find_map(|l| labeled_count(l.trim(), "passing"));
+    let failing = output
+        .lines()
+        .find_map(|l| labeled_count(l.trim(), "failing"));
+    (passing.is_some() || failing.is_some()).then(|| (passing.unwrap_or(0), failing.unwrap_or(0)))
+}
+
+/// `go test -v` prints one `--- PASS: TestX` / `--- FAIL: TestY` line per test.
+/// Count them. (The bare `ok`/`FAIL` package lines have no per-test counts.)
+fn parse_go_counts(output: &str) -> Option<(u32, u32)> {
+    let mut passed = 0;
+    let mut failed = 0;
+    let mut saw = false;
+    for line in output.lines() {
+        let l = line.trim_start();
+        if l.starts_with("--- PASS:") {
+            passed += 1;
+            saw = true;
+        } else if l.starts_with("--- FAIL:") {
+            failed += 1;
+            saw = true;
+        }
+    }
+    saw.then_some((passed, failed))
+}
+
+/// JUnit XML (`<testsuite tests="10" failures="2" errors="1" skipped="1">`),
+/// the interchange format pytest/jest/gradle/… can all emit. Prefer the
+/// aggregate `<testsuites>` element if present; else sum each `<testsuite>`.
+/// passed = tests − failures − errors − skipped; failed = failures + errors.
+fn parse_junit_counts(output: &str) -> Option<(u32, u32)> {
+    let attr = |tag: &str, name: &str| -> Option<u32> {
+        let start = tag.find(&format!("{name}=\""))? + name.len() + 2;
+        let rest = tag.get(start..)?;
+        rest[..rest.find('"')?].parse().ok()
+    };
+    let from = |tag: &str| -> Option<(u32, u32)> {
+        let tests = attr(tag, "tests")?;
+        let bad = attr(tag, "failures").unwrap_or(0) + attr(tag, "errors").unwrap_or(0);
+        let skipped = attr(tag, "skipped").unwrap_or(0);
+        Some((tests.saturating_sub(bad).saturating_sub(skipped), bad))
+    };
+    // The plural <testsuites> already aggregates — use it alone if present.
+    for chunk in output.split('<') {
+        if chunk.trim_start().starts_with("testsuites ") {
+            if let Some(counts) = from(chunk) {
+                return Some(counts);
+            }
+        }
+    }
+    let (mut passed, mut failed, mut saw) = (0, 0, false);
+    for chunk in output.split('<') {
+        if chunk.trim_start().starts_with("testsuite ") {
+            if let Some((p, f)) = from(chunk) {
+                passed += p;
+                failed += f;
+                saw = true;
+            }
+        }
+    }
+    saw.then_some((passed, failed))
 }
 
 /// Run a lint command in `workdir` and return its warning count.
@@ -412,6 +504,51 @@ test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; fini
     #[test]
     fn non_cargo_output_parses_to_none() {
         assert_eq!(parse_cargo_counts("all good, trust me"), None);
+    }
+
+    #[test]
+    fn parses_jest_and_mocha() {
+        assert_eq!(
+            parse_jest_counts("Tests:       1 failed, 12 passed, 13 total"),
+            Some((12, 1))
+        );
+        assert_eq!(parse_jest_counts("Tests: 5 passed, 5 total"), Some((5, 0)));
+        // mocha, counts on separate lines
+        assert_eq!(
+            parse_jest_counts("  12 passing (2s)\n  2 failing\n"),
+            Some((12, 2))
+        );
+        assert_eq!(parse_jest_counts("no test summary here"), None);
+    }
+
+    #[test]
+    fn parses_go_test_verbose() {
+        let out = "=== RUN   TestA\n--- PASS: TestA (0.00s)\n=== RUN   TestB\n\
+                   --- FAIL: TestB (0.01s)\n--- PASS: TestC (0.00s)\nFAIL\n";
+        assert_eq!(parse_go_counts(out), Some((2, 1)));
+        assert_eq!(parse_go_counts("ok  \tpkg\t0.2s\n"), None);
+    }
+
+    #[test]
+    fn parses_junit_xml() {
+        // Single suite: 10 tests, 2 failures, 1 error, 1 skipped -> 6 passed, 3 failed.
+        let one = r#"<testsuite name="s" tests="10" failures="2" errors="1" skipped="1">"#;
+        assert_eq!(parse_junit_counts(one), Some((6, 3)));
+        // The aggregate <testsuites> wins over inner <testsuite> (no double count).
+        let agg = "<testsuites tests=\"4\" failures=\"1\" errors=\"0\">\
+                   <testsuite tests=\"4\" failures=\"1\">";
+        assert_eq!(parse_junit_counts(agg), Some((3, 1)));
+    }
+
+    #[test]
+    fn parse_test_counts_prefers_cargo_then_falls_through() {
+        // cargo wins when present
+        assert_eq!(parse_test_counts(CARGO_OUTPUT), Some((2, 0)));
+        // falls through to jest when there's no cargo line
+        assert_eq!(
+            parse_test_counts("Tests: 3 passed, 1 failed, 4 total"),
+            Some((3, 1))
+        );
     }
 
     fn base_score() -> Score {
