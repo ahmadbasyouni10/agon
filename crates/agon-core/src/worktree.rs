@@ -281,7 +281,7 @@ mod tests {
                 list(&repo).await?.contains("agent-0"),
                 "new worktree should appear in `git worktree list`"
             );
-        } // guard dropped here -> its Drop removes the worktree + branch
+        } // guard dropped here, its Drop removes the worktree + branch
 
         assert!(!wt.exists(), "worktree directory should be gone after drop");
         Ok(())

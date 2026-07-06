@@ -1,20 +1,19 @@
 //! Emergency cleanup registries for abrupt exits (Ctrl-C, signals).
 //!
 //! Normally RAII handles everything: `WorktreeGuard::drop` removes worktrees,
-//! and a timed-out agent's process group is killed on the timeout path. But on
+//! and a timed out agent's process group is killed on the timeout path. But on
 //! a SIGINT (Ctrl-C) the process can exit WITHOUT running any `Drop`, and
 //! because agents are spawned into their OWN process groups, the terminal's
-//! Ctrl-C never reaches them — they keep running and, for `claude`/`codex`,
-//! keep spending the user's subscription. That's the exact footgun this file
-//! closes.
+//! Ctrl-C never reaches them, they keep running and will
+//! keep spending my subscription.
 //!
-//! So every in-flight child process group and worktree registers itself here
+//! So every in flight child process group and worktree registers itself here
 //! while alive and unregisters when cleaned up normally. A Ctrl-C handler calls
 //! [`reap_all`] to kill and remove whatever is still registered.
 //!
-//! Concurrency note: these run from `tokio::signal::ctrl_c()` — a normal async
-//! task, NOT a raw signal handler — so taking a `Mutex` here is safe (we are
-//! not inside an async-signal-unsafe context).
+//! Concurrency note: these run from `tokio::signal::ctrl_c()`, a normal async
+//! task, not a raw signal handler, so taking a `Mutex` here is safe (we are
+//! not inside an async signal unsafe context).
 
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
@@ -51,7 +50,7 @@ pub fn unregister_worktree(path: &Path) {
 }
 
 /// Kill every live child process group and remove every live worktree.
-/// Best-effort and idempotent; safe to call once from a Ctrl-C handler.
+/// Best effort and idempotent, safe to call once from a Ctrl-C handler.
 pub fn reap_all() {
     for pgid in lock(&LIVE_GROUPS).drain(..) {
         crate::agent::kill_process_group(pgid);
@@ -61,7 +60,7 @@ pub fn reap_all() {
     }
 }
 
-/// How many process groups are currently registered (for tests/diagnostics).
+/// How many process groups are currently registered (tests)
 pub fn live_group_count() -> usize {
     lock(&LIVE_GROUPS).len()
 }
