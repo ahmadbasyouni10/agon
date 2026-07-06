@@ -79,6 +79,7 @@ mod tests {
             attempted: true,
             green,
             empty_suite: false,
+            modified_tests: false,
             passed: if green { 1 } else { 0 },
             failed: if green { 0 } else { 1 },
             lint_warnings: 0,

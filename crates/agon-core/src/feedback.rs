@@ -54,6 +54,7 @@ mod tests {
                 attempted: true,
                 green: false,
                 empty_suite: false,
+                modified_tests: false,
                 passed: 3,
                 failed: 1,
                 lint_warnings: 0,

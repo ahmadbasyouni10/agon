@@ -198,6 +198,14 @@ pub struct Score {
     /// ranks below a green that actually exercised tests. This is the guard
     /// against the "no tests → instant false GREEN" trap.
     pub empty_suite: bool,
+    /// Tier 1c: the agent's diff modified the TEST files themselves — the
+    /// judge's one blind spot. A green earned while editing the tests may be
+    /// the agent gaming the scorer (weaken an assertion, delete a case) rather
+    /// than fixing the code, so such a green ranks below a green that left the
+    /// tests alone and is never auto-applied without a warning. Detection is
+    /// best-effort (see `diff_touches_tests`), so it INFORMS ranking, it doesn't
+    /// hard-reject: legitimately, a fix sometimes must update a test.
+    pub modified_tests: bool,
     /// Tier 2: parsed test counts, when available.
     pub passed: u32,
     pub failed: u32,
@@ -224,6 +232,7 @@ pub fn cmp_scores(a: &Score, b: &Score) -> Ordering {
         .cmp(&a.attempted) // true first
         .then(b.green.cmp(&a.green)) // green first
         .then(empty_suite_penalty(a).cmp(&empty_suite_penalty(b))) // verified-green first
+        .then(tests_modified_penalty(a).cmp(&tests_modified_penalty(b))) // didn't-touch-tests first
         .then(red_idle_penalty(a).cmp(&red_idle_penalty(b))) // see below
         .then(a.failed.cmp(&b.failed)) // fewer failures first
         .then(b.passed.cmp(&a.passed)) // more passes first
@@ -236,6 +245,14 @@ pub fn cmp_scores(a: &Score, b: &Score) -> Ordering {
 /// actually exercised tests. No effect on red runs.
 fn empty_suite_penalty(s: &Score) -> u8 {
     u8::from(s.green && s.empty_suite)
+}
+
+/// A green earned while editing the tests ranks below a green that left them
+/// alone — the anti-cheat tier. Only meaningful for greens: a red that touched
+/// tests is still just red, and in `verify` mode every attacker adds a test so
+/// the penalty applies uniformly and doesn't skew their ordering.
+fn tests_modified_penalty(s: &Score) -> u8 {
+    u8::from(s.green && s.modified_tests)
 }
 
 /// RED and changed nothing = ranks below RED with real work.
@@ -262,11 +279,73 @@ pub fn cmp_quality(a: &Score, b: &Score) -> Ordering {
         .cmp(&a.attempted)
         .then(b.green.cmp(&a.green))
         .then(empty_suite_penalty(a).cmp(&empty_suite_penalty(b)))
+        .then(tests_modified_penalty(a).cmp(&tests_modified_penalty(b)))
         .then(red_idle_penalty(a).cmp(&red_idle_penalty(b)))
         .then(a.failed.cmp(&b.failed))
         .then(b.passed.cmp(&a.passed))
         .then(a.lint_warnings.cmp(&b.lint_warnings))
         .then(a.diff_lines.cmp(&b.diff_lines))
+}
+
+/// Best-effort: does this diff modify test code? A green earned by editing the
+/// tests is the judge's blind spot — the agent may have weakened an assertion
+/// instead of fixing the code. Path-based (covers separate test files across
+/// languages) plus a scan for test-marker lines (Rust `#[test]`/`#[cfg(test)]`,
+/// python `def test_`) so same-file Rust tests aren't missed. It can't catch
+/// every case (e.g. a subtle edit deep inside an existing `#[cfg(test)]`
+/// module), which is why it INFORMS ranking and warns on apply rather than
+/// hard-rejecting.
+pub fn diff_touches_tests(patch: &str) -> bool {
+    for line in patch.lines() {
+        // Changed-file headers name the path: `+++ b/path`, `--- a/path`.
+        if let Some(path) = line
+            .strip_prefix("+++ b/")
+            .or_else(|| line.strip_prefix("--- a/"))
+        {
+            if path_looks_like_tests(path) {
+                return true;
+            }
+        }
+        // An added/removed test marker (catches same-file Rust/python tests).
+        if (line.starts_with('+') || line.starts_with('-'))
+            && !line.starts_with("+++")
+            && !line.starts_with("---")
+        {
+            let code = line[1..].trim_start();
+            if code.starts_with("#[test]")
+                || code.starts_with("#[cfg(test)]")
+                || code.starts_with("def test_")
+            {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+/// Does a changed file path look like a test file? Conventions across the
+/// common languages: a `tests`/`spec`/`__tests__` directory, or a filename that
+/// starts with `test_` / ends with `_test.*` / contains `.test.`/`.spec.`.
+fn path_looks_like_tests(path: &str) -> bool {
+    let p = path.to_ascii_lowercase();
+    if p.contains("/tests/")
+        || p.contains("/test/")
+        || p.contains("__tests__")
+        || p.contains("/spec/")
+        || p.starts_with("tests/")
+        || p.starts_with("test/")
+    {
+        return true;
+    }
+    let file = p.rsplit('/').next().unwrap_or(&p);
+    file.starts_with("test_")
+        || file.contains(".test.")
+        || file.contains(".spec.")
+        || file.ends_with("_test.rs")
+        || file.ends_with("_test.py")
+        || file.ends_with("_test.go")
+        || file.ends_with("_spec.rb")
+        || file == "tests.sh"
 }
 
 /// One line a human can read to know why this contender ranked where it did.
@@ -293,8 +372,15 @@ pub fn explain(score: &Score) -> String {
     } else {
         String::new()
     };
+    // Flag a green that edited the tests — the reader should double-check it
+    // fixed the code rather than the scorer.
+    let cheat = if score.green && score.modified_tests {
+        " · ⚠ modified tests".to_string()
+    } else {
+        String::new()
+    };
     format!(
-        "{tests}{lint} · {} changed lines · {:.1}s",
+        "{tests}{lint}{cheat} · {} changed lines · {:.1}s",
         score.diff_lines,
         score.duration_ms as f64 / 1000.0
     )
@@ -333,12 +419,51 @@ test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; fini
             attempted: true,
             green: true,
             empty_suite: false,
+            modified_tests: false,
             passed: 2,
             failed: 0,
             lint_warnings: 0,
             diff_lines: 10,
             duration_ms: 5_000,
         }
+    }
+
+    #[test]
+    fn clean_green_beats_a_green_that_edited_the_tests() {
+        // Two greens with identical counts: the one that left the tests alone
+        // must outrank the one that modified them (the anti-cheat tier).
+        let clean = base_score();
+        let cheater = Score {
+            modified_tests: true,
+            ..base_score()
+        };
+        assert_eq!(cmp_scores(&clean, &cheater), Ordering::Less);
+        // But a green-that-touched-tests still beats an outright red.
+        let red = Score {
+            green: false,
+            passed: 0,
+            failed: 1,
+            ..base_score()
+        };
+        assert_eq!(cmp_scores(&cheater, &red), Ordering::Less);
+    }
+
+    #[test]
+    fn diff_touches_tests_spots_test_edits_across_languages() {
+        // A separate test file, by path.
+        assert!(diff_touches_tests(
+            "--- a/x.rs\n+++ b/tests/auth_test.rs\n+assert!(true);\n"
+        ));
+        assert!(diff_touches_tests("+++ b/src/__tests__/login.test.js\n"));
+        assert!(diff_touches_tests("+++ b/foo/test_parse.py\n"));
+        // A same-file Rust test, by marker line.
+        assert!(diff_touches_tests(
+            "--- a/src/lib.rs\n+++ b/src/lib.rs\n+    #[test]\n+    fn sneaky() {}\n"
+        ));
+        // A real source-only fix touches no tests.
+        assert!(!diff_touches_tests(
+            "--- a/src/parse.rs\n+++ b/src/parse.rs\n-    a - b\n+    a + b\n"
+        ));
     }
 
     #[test]

@@ -284,6 +284,7 @@ async fn run_one(
                     attempted: false,
                     green: false,
                     empty_suite: false,
+                    modified_tests: false,
                     passed: 0,
                     failed: 0,
                     lint_warnings: 0,
@@ -392,6 +393,12 @@ pub(crate) async fn attempt_and_judge(
         empty_suite: report
             .as_ref()
             .map(|r| r.counts == Some((0, 0)))
+            .unwrap_or(false),
+        // Anti-cheat: did this agent's diff edit the tests themselves? A green
+        // that touched the tests is a suspect green (see the judge tier).
+        modified_tests: diff
+            .as_ref()
+            .map(|d| judge::diff_touches_tests(&d.patch))
             .unwrap_or(false),
         passed,
         failed,

@@ -562,6 +562,15 @@ async fn run_headless(repo: &std::path::Path, cfg: RaceConfig, opts: HeadlessOpt
                 // `applied` rather than `?`-ing out.
                 match git_apply_stdin(repo, patch) {
                     Ok(()) => {
+                        // Anti-cheat heads-up: this green touched the tests, so
+                        // it may have gamed the judge rather than fixed the code.
+                        if w.score.modified_tests {
+                            eprintln!(
+                                "⚠ {}'s winning patch MODIFIED TEST FILES — a green here may be \
+                                 the agent editing the tests, not fixing the code. Review it.",
+                                w.agent
+                            );
+                        }
                         let msg = format!("applied {}'s patch to {}", w.agent, repo.display());
                         if opts.json {
                             eprintln!("{msg}");
