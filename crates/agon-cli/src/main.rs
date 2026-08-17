@@ -77,10 +77,9 @@ enum Cmd {
         /// Repo to race in (defaults to the current directory).
         #[arg(long, default_value = ".")]
         repo: PathBuf,
-        /// Comma-separated agents: claude | codex | ollama:<model> | a
-        /// [providers.<name>] you defined in .agon.toml | custom:<name>=<cmd>.
-        /// Add a persona with @: claude@surgical, claude@bold (personas:
-        /// surgical, bold, test-first, cautious). Same model, different strategies.
+        /// Comma-separated agents: claude | claude:<model> | codex | codex:<model>
+        /// | ollama:<model> | a [providers.<name>] in .agon.toml | custom:<name>=<cmd>.
+        /// Persona: claude@surgical or claude:sonnet@bold.
         #[arg(long)]
         agents: Option<String>,
         /// Shell command the judge runs in each worktree.
@@ -517,7 +516,7 @@ struct HeadlessOpts {
 fn pick_synthesizer(agents: &[Contender]) -> Option<Contender> {
     let spec = agents
         .iter()
-        .find(|c| matches!(c.spec, AgentSpec::Claude))
+        .find(|c| matches!(c.spec, AgentSpec::Claude { .. }))
         .or_else(|| agents.first())?
         .spec
         .clone();
@@ -1371,10 +1370,10 @@ fn bin_available(bin: &str) -> bool {
 fn agent_unavailable_reason(spec: &AgentSpec, ollama: &Option<Vec<String>>) -> Option<String> {
     let first_word = |cmd: &str| cmd.split_whitespace().next().unwrap_or(cmd).to_string();
     match spec {
-        AgentSpec::Claude => {
+        AgentSpec::Claude { .. } => {
             (!bin_available("claude")).then(|| "the `claude` CLI is not installed".to_string())
         }
-        AgentSpec::Codex => {
+        AgentSpec::Codex { .. } => {
             (!bin_available("codex")).then(|| "the `codex` CLI is not installed".to_string())
         }
         AgentSpec::Provider { command, .. } => {
@@ -1496,7 +1495,8 @@ fn resolve_spec(
     }
     AgentSpec::parse(name).map_err(|_| {
         anyhow::anyhow!(
-            "unknown agent {name:?} - built-ins are claude, codex, ollama:<model>; \
+            "unknown agent {name:?} - built-ins are claude, claude:<model>, codex, \
+             ollama:<model>; \
              define any other CLI agent in [providers.{name}] in .agon.toml \
              (command = \"...\"), or use custom:<name>=<command>"
         )
@@ -1628,12 +1628,7 @@ fn save_patch_text(
     Ok(Some(path.canonicalize().unwrap_or(path)))
 }
 
-/// Print the podium, save the effective patch, and tell the user how to apply it.
-fn report(
-    outcome: &RaceOutcome,
-    save_patch: Option<&std::path::Path>,
-    effective: Option<&str>,
-) -> Result<Option<PathBuf>> {
+fn print_podium(outcome: &RaceOutcome) {
     println!(
         "\n{} (base {})",
         paint::bold("=== VERDICT ==="),
@@ -1659,6 +1654,15 @@ fn report(
         };
         println!("{medal} {agent} - {expl}");
     }
+}
+
+/// Print the podium, save the effective patch, and tell the user how to apply it.
+fn report(
+    outcome: &RaceOutcome,
+    save_patch: Option<&std::path::Path>,
+    effective: Option<&str>,
+) -> Result<Option<PathBuf>> {
+    print_podium(outcome);
 
     let path = save_patch_text(effective, save_patch)?;
     match &path {
@@ -1935,8 +1939,12 @@ async fn demo_race() -> Result<()> {
         rubric: Rubric::Off,
     };
     let outcome = race_with_live_output(&repo, cfg, false, None).await?;
-    let effective = outcome.winner().map(|w| w.patch.clone());
-    report(&outcome, None, effective.as_deref())?;
+    print_podium(&outcome);
+    if let Some(patch) = outcome.winner().map(|w| w.patch.as_str()) {
+        if !patch.trim().is_empty() {
+            println!("\nwinning patch:\n{}", patch.trim_end());
+        }
+    }
     println!("\n(that patch came from a real git worktree that has already cleaned itself up)");
     Ok(())
 }

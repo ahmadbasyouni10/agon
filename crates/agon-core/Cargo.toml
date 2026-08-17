@@ -6,12 +6,13 @@ license.workspace = true
 description = "Engine for agon: race AI coding agents, judge by real tests."
 repository.workspace = true
 homepage.workspace = true
+readme = "../../README.md"
 keywords.workspace = true
 categories.workspace = true
 
 [features]
-# Guided learning exercises with intentionally-unimplemented functions; kept
-# out of the default build so the published crate ships no `todo!()`.
+# Guided learning copies; the engine already has the real implementations.
+# Enable with `cargo test --features exercises`.
 exercises = []
 
 [dependencies]
