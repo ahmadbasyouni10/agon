@@ -1,8 +1,7 @@
-//! Synthesis (idea-fusion): after a race, a synthesizer agent reads every
-//! attempt's diff and forges ONE merged solution. It replaces the winner ONLY
-//! if the deterministic judge says it's actually better — a frankenpatch that
-//! regresses is discarded. (Mixture-of-agents for code: an ensemble that keeps
-//! the best of each attempt often beats any single one.)
+//! After a race, a synthesizer reads every attempt's diff and forges one merge.
+//!
+//! The merge replaces the winner only if the judge says it's better. A
+//! frankenpatch that regresses is discarded.
 
 use std::path::Path;
 
@@ -13,16 +12,15 @@ use crate::agent::Contender;
 use crate::judge;
 use crate::race::{self, RaceConfig, RaceEvent, RaceOutcome, Verdict};
 
-/// Run synthesis over a finished race. Returns `Some(verdict)` ONLY if the
-/// merged solution beats the current winner; `None` if there's nothing to fuse
-/// or it didn't improve on what the race already found.
+/// Run synthesis over a finished race. Returns `Some` only if the merge beats
+/// the current winner; `None` if there's nothing to fuse or it didn't improve.
 pub async fn run_synthesis(
     repo: &Path,
     cfg: &RaceConfig,
     outcome: &RaceOutcome,
     synthesizer: &Contender,
 ) -> Result<Option<Verdict>> {
-    // Need at least two real attempts (with diffs) to have ideas to combine.
+    // Need at least two real attempts with diffs to have ideas to combine.
     let contributors: Vec<&Verdict> = outcome
         .verdicts
         .iter()
@@ -37,8 +35,7 @@ pub async fn run_synthesis(
     let wt_path = race::runs_dir()?.join(&run_id);
     let branch = format!("agon/synth-{}", std::process::id());
 
-    // A throwaway event channel — the CLI prints synthesis's own one-liner, so
-    // these progress events are dropped (all sends are best-effort `.ok()`).
+    // Throwaway channel: the CLI prints its own one-liner, so these events are dropped.
     let (tx, _rx) = mpsc::channel::<RaceEvent>(16);
     let mut verdict = race::attempt_and_judge(
         repo,
@@ -53,7 +50,6 @@ pub async fn run_synthesis(
     .await?;
     verdict.agent = "synthesis".to_string();
 
-    // Keep it only if it genuinely beats the race winner.
     let better = match outcome.winner() {
         Some(w) => judge::cmp_scores(&verdict.score, &w.score) == std::cmp::Ordering::Less,
         None => true,
@@ -86,6 +82,7 @@ mod tests {
     use super::*;
     use crate::agent::AgentSpec;
     use crate::judge::Score;
+    use crate::rubric::Rubric;
 
     fn verdict(agent: &str, patch: &str, green: bool) -> Verdict {
         Verdict {
@@ -118,8 +115,7 @@ mod tests {
         assert!(p.contains("claude") && p.contains("qwen"));
     }
 
-    /// End-to-end: two agents each write half the answer; a synthesizer that
-    /// combines them into the full answer must WIN and be returned.
+    /// Two agents each write half the answer; a synthesizer that combines them must win.
     #[tokio::test]
     async fn synthesis_that_beats_the_winner_is_returned() -> Result<()> {
         use tokio::process::Command;
@@ -127,7 +123,7 @@ mod tests {
         let repo = tmp.path().join("proj");
         std::fs::create_dir(&repo)?;
         std::fs::write(repo.join("out.txt"), "start\n")?;
-        // Green requires BOTH lines; each racer writes only one → both RED.
+        // Green requires both lines; each racer writes only one, so both red.
         std::fs::write(
             repo.join("check.sh"),
             "grep -q alpha out.txt && grep -q bravo out.txt && echo ok || exit 1\n",
@@ -171,6 +167,7 @@ mod tests {
             agent_timeout: std::time::Duration::from_secs(20),
             test_timeout: std::time::Duration::from_secs(20),
             budget_usd: None,
+            rubric: Rubric::Off,
         };
         let (tx, _rx) = mpsc::channel(64);
         let outcome = race::run_race(&repo, cfg.clone(), tx).await?;
@@ -179,7 +176,7 @@ mod tests {
             "both racers RED alone"
         );
 
-        // The synthesizer writes BOTH lines — it should go green and win.
+        // Writes both lines, so it should go green and win.
         let synthesizer = Contender::plain(AgentSpec::Custom {
             name: "synth".into(),
             command: "printf 'alpha\\nbravo\\n' >> out.txt; true".into(),

@@ -1,10 +1,7 @@
-//! The Judge — test-execution-first scoring (an LLM never overrides
-//! a hard test result).
+//! Test-execution-first scoring. An LLM never overrides a hard test result.
 //!
-//! The judge answers one question per contender: *run the repo's real test
-//! command in this agent's worktree — what happened?* Scores are then compared
-//! with a strict, published ordering, so a verdict is reproducible and
-//! explainable, never "the AI liked this one better".
+//! Run the repo's real test command in each worktree, then rank with a
+//! published ordering so a verdict is reproducible.
 
 use std::cmp::Ordering;
 use std::path::Path;
@@ -24,14 +21,14 @@ pub struct TestReport {
     /// understand (cargo, jest/mocha, go, JUnit XML); unrecognized runners fall
     /// back to the exit code alone. See `parse_test_counts`.
     pub counts: Option<(u32, u32)>,
-    /// Last chunk of output — the evidence quoted in verdicts and (in multi-round mode)
+    /// Last chunk of output - the evidence quoted in verdicts and (in multi-round mode)
     /// fed back into the next generation's prompts.
     pub tail: String,
     pub duration: Duration,
 }
 
 /// Build a `sh -c <cmd>` command that runs agent-authored code safely: keys
-/// scrubbed (the test/build code is untrusted — same rule as spawning the
+/// scrubbed (the test/build code is untrusted - same rule as spawning the
 /// agent itself), its own process group so a timeout kills the whole tree,
 /// no stdin, piped output, kill-on-drop.
 fn sandboxed_sh(cmd: &str, workdir: &Path) -> Command {
@@ -44,8 +41,10 @@ fn sandboxed_sh(cmd: &str, workdir: &Path) -> Command {
         .stderr(Stdio::piped())
         .process_group(0)
         .kill_on_drop(true);
-    for var in crate::agent::SCRUBBED_ENV {
-        command.env_remove(var);
+    for (k, _) in std::env::vars() {
+        if crate::agent::is_sensitive_env_var(&k) {
+            command.env_remove(&k);
+        }
     }
     command
 }
@@ -64,7 +63,7 @@ pub async fn run_tests(test_cmd: &str, workdir: &Path, timeout: Duration) -> Res
 
     let output = match tokio::time::timeout(timeout, child.wait_with_output()).await {
         // A test suite that never finishes is a failing test suite. Reap the
-        // whole group first — a hung `cargo test` leaves a live test binary.
+        // whole group first - a hung `cargo test` leaves a live test binary.
         Err(_elapsed) => {
             if let Some(pgid) = pgid {
                 crate::agent::kill_process_group(pgid);
@@ -97,23 +96,59 @@ pub async fn run_tests(test_cmd: &str, workdir: &Path, timeout: Duration) -> Res
 }
 
 /// Parse `(passed, failed)` from a test run, trying each known runner format in
-/// turn. `None` if we recognize none — the judge then falls back to the exit
+/// turn. `None` if we recognize none - the judge then falls back to the exit
 /// code alone, which still works for any runner. Richer counts unlock the
 /// "more passes / fewer failures" tie-breakers, so it's worth understanding the
 /// common ecosystems.
 pub fn parse_test_counts(output: &str) -> Option<(u32, u32)> {
     parse_cargo_counts(output)
-        // pytest (`===== 3 passed, 1 failed =====`) chains in HERE once
-        // Exercise 1 (parse_pytest_counts) is implemented and moved into judge.
+        .or_else(|| parse_pytest_counts(output))
         .or_else(|| parse_jest_counts(output))
         .or_else(|| parse_go_counts(output))
         .or_else(|| parse_junit_counts(output))
 }
 
+/// pytest summary: `===== 3 passed, 1 failed in 0.12s =====`.
+/// Missing counts are 0. `error` is ignored (the exercise treats it that way).
+pub fn parse_pytest_counts(output: &str) -> Option<(u32, u32)> {
+    for line in output.lines() {
+        let t = line.trim().trim_matches('=').trim();
+        if !t.contains(" in ") {
+            continue;
+        }
+        if !(t.contains(" passed") || t.contains(" failed") || t.contains(" error")) {
+            continue;
+        }
+        let mut passed = 0u32;
+        let mut failed = 0u32;
+        let mut saw = false;
+        for part in t.split(',') {
+            let tokens: Vec<&str> = part.split_whitespace().collect();
+            for w in tokens.windows(2) {
+                let label = w[1].trim_end_matches(|c: char| !c.is_ascii_alphabetic());
+                let Ok(n) = w[0].parse::<u32>() else {
+                    continue;
+                };
+                if label == "passed" {
+                    passed = n;
+                    saw = true;
+                } else if label == "failed" {
+                    failed = n;
+                    saw = true;
+                }
+            }
+        }
+        if saw {
+            return Some((passed, failed));
+        }
+    }
+    None
+}
+
 /// Pull `(passed, failed)` totals out of `cargo test` output.
 ///
 /// Cargo prints one summary line per test target, e.g.
-/// `test result: ok. 2 passed; 0 failed; 0 ignored; ...` — a workspace run
+/// `test result: ok. 2 passed; 0 failed; 0 ignored; ...` - a workspace run
 /// prints several (lib tests, integration tests, doc-tests), so we SUM them.
 /// Returns `None` if no such line exists (not a cargo project).
 pub fn parse_cargo_counts(output: &str) -> Option<(u32, u32)> {
@@ -149,7 +184,7 @@ fn labeled_count(s: &str, label: &str) -> Option<u32> {
 
 /// jest (`Tests: 1 failed, 12 passed, 13 total`) and mocha (`12 passing` /
 /// `2 failing`). Both put the number right before the label, so the same
-/// token scan as cargo works — just different label words.
+/// token scan as cargo works - just different label words.
 fn parse_jest_counts(output: &str) -> Option<(u32, u32)> {
     for line in output.lines() {
         if let Some(rest) = line.trim().strip_prefix("Tests:") {
@@ -203,7 +238,7 @@ fn parse_junit_counts(output: &str) -> Option<(u32, u32)> {
         let skipped = attr(tag, "skipped").unwrap_or(0);
         Some((tests.saturating_sub(bad).saturating_sub(skipped), bad))
     };
-    // The plural <testsuites> already aggregates — use it alone if present.
+    // The plural <testsuites> already aggregates - use it alone if present.
     for chunk in output.split('<') {
         if chunk.trim_start().starts_with("testsuites ") {
             if let Some(counts) = from(chunk) {
@@ -228,7 +263,7 @@ fn parse_junit_counts(output: &str) -> Option<(u32, u32)> {
 ///
 /// Unlike `run_tests` this keeps the FULL output (counting on a truncated
 /// tail would under-count), and a lint command that errors or times out is
-/// reported as u32::MAX warnings — a contender whose lint step exploded
+/// reported as u32::MAX warnings - a contender whose lint step exploded
 /// should rank below one that linted clean, not tie with it.
 pub async fn run_lint(lint_cmd: &str, workdir: &Path, timeout: Duration) -> Result<u32> {
     let child = sandboxed_sh(lint_cmd, workdir)
@@ -266,7 +301,7 @@ pub async fn run_lint(lint_cmd: &str, workdir: &Path, timeout: Duration) -> Resu
 ///
 /// Heuristic on purpose: a line starting with "warning" is one warning. Cargo
 /// also prints a summary line ("warning: `x` generated 3 warnings") which this
-/// over-counts by one — harmless, because the judge only ever COMPARES counts
+/// over-counts by one - harmless, because the judge only ever COMPARES counts
 /// produced by the same rule. Fairness needs consistency, not precision.
 pub fn count_warnings(output: &str) -> u32 {
     output
@@ -277,7 +312,7 @@ pub fn count_warnings(output: &str) -> u32 {
 
 /// Everything the ranking needs to know about one contender's attempt.
 ///
-/// Field order mirrors judging priority — see `cmp_scores`.
+/// Field order mirrors judging priority - see `cmp_scores`.
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
 pub struct Score {
     /// Tier 0: the agent actually produced an attempt (didn't crash/time out).
@@ -286,11 +321,11 @@ pub struct Score {
     pub green: bool,
     /// Tier 1b: green, but we parsed positive evidence that ZERO tests ran (an
     /// empty/trivial suite: `test result: ... 0 passed; 0 failed`). A
-    /// green-but-empty run verified NOTHING — it must never be auto-applied and
+    /// green-but-empty run verified NOTHING - it must never be auto-applied and
     /// ranks below a green that actually exercised tests. This is the guard
     /// against the "no tests → instant false GREEN" trap.
     pub empty_suite: bool,
-    /// Tier 1c: the agent's diff modified the TEST files themselves — the
+    /// Tier 1c: the agent's diff modified the TEST files themselves - the
     /// judge's one blind spot. A green earned while editing the tests may be
     /// the agent gaming the scorer (weaken an assertion, delete a case) rather
     /// than fixing the code, so such a green ranks below a green that left the
@@ -301,11 +336,11 @@ pub struct Score {
     /// Tier 2: parsed test counts, when available.
     pub passed: u32,
     pub failed: u32,
-    /// Tier 3: lint warnings (0 when no lint command is configured — the same
+    /// Tier 3: lint warnings (0 when no lint command is configured - the same
     /// rule for every contender, so it never skews a race). Cleanliness ranks
     /// ABOVE diff size: a slightly bigger clean fix beats a compact lint-fest.
     pub lint_warnings: u32,
-    /// Tier 4: total changed lines (added + removed). Smaller is better —
+    /// Tier 4: total changed lines (added + removed). Smaller is better  -
     /// a surgical fix beats a rewrite that happens to pass.
     pub diff_lines: u64,
     /// Tier 5: wall-clock milliseconds. Final tie-breaker only.
@@ -340,7 +375,7 @@ fn empty_suite_penalty(s: &Score) -> u8 {
 }
 
 /// A green earned while editing the tests ranks below a green that left them
-/// alone — the anti-cheat tier. Only meaningful for greens: a red that touched
+/// alone - the anti-cheat tier. Only meaningful for greens: a red that touched
 /// tests is still just red, and in `verify` mode every attacker adds a test so
 /// the penalty applies uniformly and doesn't skew their ordering.
 fn tests_modified_penalty(s: &Score) -> u8 {
@@ -352,20 +387,20 @@ fn tests_modified_penalty(s: &Score) -> u8 {
 /// Without this tier, "do nothing" is unbeatable among red attempts whenever
 /// test counts are unparseable (exit-code-only runners): everything ties and
 /// the empty diff wins the smaller-diff tier. End-to-end testing caught the
-/// consequence — the evolve loop fed a do-nothing "best" into round 2's
+/// consequence - the evolve loop fed a do-nothing "best" into round 2's
 /// rematch prompt and starved the field of the real failure evidence. An
 /// idle red attempt is barely better than not attempting; it must never
-/// outrank progress. (Green with an empty diff stays legit — the base may
+/// outrank progress. (Green with an empty diff stays legit - the base may
 /// already pass.)
 fn red_idle_penalty(s: &Score) -> u8 {
     u8::from(!s.green && s.diff_lines == 0)
 }
 
-/// Like `cmp_scores` but IGNORING wall-clock time — the comparison for "did
+/// Like `cmp_scores` but IGNORING wall-clock time - the comparison for "did
 /// this round actually make progress?". Duration is a fine tie-breaker for
 /// ranking a podium, but treating a few-milliseconds-faster rerun of the same
 /// wrong answer as "improvement" would let timing jitter defeat plateau
-/// detection (the evolve loop's stop guard — found by exactly that bug).
+/// detection (the evolve loop's stop guard - found by exactly that bug).
 pub fn cmp_quality(a: &Score, b: &Score) -> Ordering {
     b.attempted
         .cmp(&a.attempted)
@@ -380,7 +415,7 @@ pub fn cmp_quality(a: &Score, b: &Score) -> Ordering {
 }
 
 /// Best-effort: does this diff modify test code? A green earned by editing the
-/// tests is the judge's blind spot — the agent may have weakened an assertion
+/// tests is the judge's blind spot - the agent may have weakened an assertion
 /// instead of fixing the code. Path-based (covers separate test files across
 /// languages) plus a scan for test-marker lines (Rust `#[test]`/`#[cfg(test)]`,
 /// python `def test_`) so same-file Rust tests aren't missed. It can't catch
@@ -447,7 +482,7 @@ pub fn explain(score: &Score) -> String {
     }
     let tests = if score.green && score.empty_suite {
         // Honest about the trap: exit 0 but nothing ran.
-        "GREEN but 0 tests ran — nothing verified".to_string()
+        "GREEN but 0 tests ran - nothing verified".to_string()
     } else {
         match (score.green, score.passed + score.failed) {
             (true, 0) => "tests GREEN".to_string(),
@@ -464,7 +499,7 @@ pub fn explain(score: &Score) -> String {
     } else {
         String::new()
     };
-    // Flag a green that edited the tests — the reader should double-check it
+    // Flag a green that edited the tests - the reader should double-check it
     // fixed the code rather than the scorer.
     let cheat = if score.green && score.modified_tests {
         " · ⚠ modified tests".to_string()
@@ -542,12 +577,34 @@ test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; fini
 
     #[test]
     fn parse_test_counts_prefers_cargo_then_falls_through() {
-        // cargo wins when present
         assert_eq!(parse_test_counts(CARGO_OUTPUT), Some((2, 0)));
-        // falls through to jest when there's no cargo line
         assert_eq!(
             parse_test_counts("Tests: 3 passed, 1 failed, 4 total"),
             Some((3, 1))
+        );
+        assert_eq!(
+            parse_test_counts("========== 3 passed, 1 failed in 0.12s ==========\n"),
+            Some((3, 1))
+        );
+    }
+
+    #[test]
+    fn parses_pytest_summaries() {
+        assert_eq!(
+            parse_pytest_counts("========== 3 passed, 1 failed in 0.12s ==========\n"),
+            Some((3, 1))
+        );
+        assert_eq!(
+            parse_pytest_counts("========== 5 passed in 0.03s ==========\n"),
+            Some((5, 0))
+        );
+        assert_eq!(
+            parse_pytest_counts("========== 2 failed, 1 error in 0.50s ==========\n"),
+            Some((0, 2))
+        );
+        assert_eq!(
+            parse_pytest_counts("test result: ok. 2 passed; 0 failed;"),
+            None
         );
     }
 
@@ -636,7 +693,7 @@ test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; fini
     #[test]
     fn cleaner_code_beats_smaller_diff() {
         // Both green with equal test counts: fewer lint warnings wins even
-        // against a smaller diff — cleanliness ranks above surgical size.
+        // against a smaller diff - cleanliness ranks above surgical size.
         let clean_but_bigger = Score {
             lint_warnings: 0,
             diff_lines: 40,
@@ -733,7 +790,7 @@ test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; fini
 
     #[tokio::test]
     async fn api_keys_never_reach_the_test_command() {
-        // The test command runs code the agent wrote — it must not see keys.
+        // The test command runs code the agent wrote - it must not see keys.
         std::env::set_var("ANTHROPIC_API_KEY", "sk-must-not-leak");
         let tmp = tempfile::tempdir().unwrap();
         let report = run_tests(

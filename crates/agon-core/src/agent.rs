@@ -25,7 +25,24 @@ use crate::patch;
 /// Environment variables that must never reach a spawned agent OR any command
 /// run inside its worktree (tests, lint), because those execute code the
 /// agent just wrote. `pub(crate)` so the judge scrubs the same list.
-pub(crate) const SCRUBBED_ENV: &[&str] = &["ANTHROPIC_API_KEY", "OPENAI_API_KEY"];
+/// Names that look like secrets. `_PUBLIC` suffix is allowed (publishable tokens).
+pub(crate) fn is_sensitive_env_var(name: &str) -> bool {
+    let u = name.to_ascii_uppercase();
+    if u.ends_with("_PUBLIC") {
+        return false;
+    }
+    ["API_KEY", "SECRET", "TOKEN", "PASSWORD"]
+        .iter()
+        .any(|n| u.contains(n))
+}
+
+fn scrub_child_env(cmd: &mut Command) {
+    for (k, _) in std::env::vars() {
+        if is_sensitive_env_var(&k) {
+            cmd.env_remove(&k);
+        }
+    }
+}
 
 /// Which brain drives a competitor.
 #[derive(Debug, Clone, PartialEq)]
@@ -195,7 +212,7 @@ impl Contender {
         }
     }
 
-    /// Whether this contender's results feed the persistent leaderboard —
+    /// Whether this contender's results feed the persistent leaderboard  -
     /// delegates to the spec so the decision is by brain, not display name.
     pub fn is_rateable(&self) -> bool {
         self.spec.is_rateable()
@@ -205,7 +222,7 @@ impl Contender {
 /// What happened when an agent attempted the task.
 #[derive(Debug)]
 pub enum AttemptOutcome {
-    /// The agent ran to completion (its edits may still be wrong — the judge
+    /// The agent ran to completion (its edits may still be wrong - the judge
     /// decides that, not us).
     Completed,
     /// The agent blew its time budget and was killed.
@@ -220,7 +237,7 @@ pub struct Attempt {
     pub agent: String,
     pub outcome: AttemptOutcome,
     pub duration: Duration,
-    /// The last chunk of the agent's combined stdout+stderr — enough to debug
+    /// The last chunk of the agent's combined stdout+stderr - enough to debug
     /// a weird attempt without storing megabytes.
     pub output_tail: String,
     /// Dollars this attempt cost, when we can know it: 0.0 for local (free)
@@ -288,7 +305,7 @@ pub async fn run(spec: &AgentSpec, task: &str, workdir: &Path, timeout: Duration
             let cost_usd = match spec {
                 AgentSpec::Local { .. } => Some(0.0), // local models are free
                 // claude reports total_cost_usd (when capture is on); codex and
-                // custom agents may too — parse it if present, else None.
+                // custom agents may too - parse it if present, else None.
                 _ => parse_claude_cost(&output_tail),
             };
             Attempt {
@@ -301,8 +318,8 @@ pub async fn run(spec: &AgentSpec, task: &str, workdir: &Path, timeout: Duration
         }
         Err(err) => Attempt {
             agent: spec.name(),
-            // `{err:#}` prints the whole anyhow context chain on one line —
-            // "could not reach Ollama...: connection refused" — which is what
+            // `{err:#}` prints the whole anyhow context chain on one line  -
+            // "could not reach Ollama...: connection refused" - which is what
             // you want in a verdict.
             outcome: AttemptOutcome::Failed {
                 reason: format!("{err:#}"),
@@ -328,15 +345,13 @@ async fn run_cli(
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
-        // Own process group, so a timeout can SIGKILL the WHOLE tree — a
+        // Own process group, so a timeout can SIGKILL the WHOLE tree - a
         // `claude` CLI forks its own children, and kill_on_drop only reaps
         // the direct `sh`. Without this, a timed-out agent leaks a live
         // subprocess that keeps billing (the exact footgun we guard against).
         .process_group(0)
         .kill_on_drop(true);
-    for var in SCRUBBED_ENV {
-        cmd.env_remove(var);
-    }
+    scrub_child_env(&mut cmd);
 
     let child = cmd
         .spawn()
@@ -372,7 +387,7 @@ async fn run_cli(
                 ))
             }
         }
-        // The wait itself failed (rare I/O error). Do NOT `?` out here — that
+        // The wait itself failed (rare I/O error). Do NOT `?` out here - that
         // would return before the unregister below and leak this pgid in the
         // Ctrl-C reaper registry, where after PID reuse reap_all could SIGKILL
         // an innocent process. Kill the group defensively and report a failed
@@ -389,7 +404,7 @@ async fn run_cli(
             ))
         }
     };
-    // The group is reaped (finished or killed) — forget it either way.
+    // The group is reaped (finished or killed) - forget it either way.
     if let Some(pgid) = pgid {
         crate::cleanup::unregister_group(pgid);
     }
@@ -398,9 +413,9 @@ async fn run_cli(
 
 /// Run a local Ollama model: one chat turn, then apply its `<file>` blocks.
 ///
-/// This is deliberately the *simplest possible* local agent — no tools, no
+/// This is deliberately the *simplest possible* local agent - no tools, no
 /// multi-turn loop. It reads the task (which should name the file to fix and
-/// include its current contents — see `local_prompt`), replies with whole
+/// include its current contents - see `local_prompt`), replies with whole
 /// files, and we write them. Good enough for small tasks; the multi-turn
 /// version is a later phase.
 async fn run_local(
@@ -423,11 +438,10 @@ async fn run_local(
 
 /// The shared style contract every competitor receives with its task.
 ///
-/// Same rules for everyone — a fairness requirement, not just taste: the judge
+/// Same rules for everyone - a fairness requirement, not just taste: the judge
 /// penalizes bloat (diff size ranks above speed), so every agent must hear the
 /// same "write it like a senior engineer" brief or the comparison is rigged.
-/// This is prompting-side quality; measuring-side quality (lint tier, LLM
-/// rubric on ties) is planned future work.
+/// Lint count and the optional LLM rubric on ties are the measuring side.
 pub fn styled_task(task: &str) -> String {
     format!(
         "{task}\n\n\
@@ -479,7 +493,7 @@ pub(crate) fn kill_process_group(pgid: u32) {
 }
 
 /// Quote a string for `sh -c` (single-quote wrapping, POSIX style).
-fn shell_quote(s: &str) -> String {
+pub(crate) fn shell_quote(s: &str) -> String {
     // In single quotes everything is literal except ' itself, which is spelled
     // '\'' (close quote, escaped quote, reopen quote).
     format!("'{}'", s.replace('\'', r"'\''"))
@@ -617,7 +631,7 @@ mod tests {
             name: "sleeper".into(),
             // The runner appends the task as a final argument; the trailing
             // `#` comments it out so this really runs `sleep 30` (a bare
-            // "sleep 30" would become `sleep 30 'nap'` — a usage error that
+            // "sleep 30" would become `sleep 30 'nap'` - a usage error that
             // exits instantly instead of hanging. Ask the git log how we know.)
             command: "sleep 30 #".into(),
         };
@@ -630,20 +644,31 @@ mod tests {
 
     #[tokio::test]
     async fn scrubbed_env_never_reaches_children() {
-        // SAFETY-of-test note: set_var affects this test process only.
         std::env::set_var("ANTHROPIC_API_KEY", "sk-should-never-leak");
+        std::env::set_var("GH_TOKEN", "ghs-should-never-leak");
         let tmp = tempfile::tempdir().unwrap();
         let spec = AgentSpec::Custom {
             name: "leak-check".into(),
-            command: "printenv ANTHROPIC_API_KEY > leaked.txt; true".into(),
+            command:
+                "printenv ANTHROPIC_API_KEY > leaked.txt; printenv GH_TOKEN >> leaked.txt; true"
+                    .into(),
         };
         let attempt = run(&spec, "x", tmp.path(), Duration::from_secs(10)).await;
         assert!(matches!(attempt.outcome, AttemptOutcome::Completed));
         let leaked = std::fs::read_to_string(tmp.path().join("leaked.txt")).unwrap_or_default();
         assert!(
             leaked.trim().is_empty(),
-            "API key leaked into the child environment"
+            "secret leaked into the child environment"
         );
         std::env::remove_var("ANTHROPIC_API_KEY");
+        std::env::remove_var("GH_TOKEN");
+    }
+
+    #[test]
+    fn sensitive_env_names() {
+        assert!(is_sensitive_env_var("openai_api_key"));
+        assert!(is_sensitive_env_var("GH_TOKEN"));
+        assert!(!is_sensitive_env_var("HOME"));
+        assert!(!is_sensitive_env_var("STRIPE_TOKEN_PUBLIC"));
     }
 }

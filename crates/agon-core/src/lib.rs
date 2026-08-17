@@ -2,9 +2,7 @@ pub mod agent;
 pub mod bench;
 pub mod cleanup;
 pub mod evolve;
-// Guided contributor exercises (a few functions left unimplemented on purpose).
-// Behind a feature so the default/published build ships no unimplemented code;
-// work on them with `cargo test --features exercises`.
+// Contributor exercises, feature-gated so the default build has no unimplemented code.
 #[cfg(feature = "exercises")]
 pub mod exercises;
 pub mod feedback;
@@ -12,6 +10,7 @@ pub mod judge;
 pub mod patch;
 pub mod race;
 pub mod ratings;
+pub mod rubric;
 pub mod synthesis;
 pub mod tdd;
 pub mod verify;
@@ -22,15 +21,13 @@ use serde::{Deserialize, Serialize};
 
 const OLLAMA_CHAT_URL: &str = "http://localhost:11434/api/chat";
 
-/// Is there a live HTTP server at `url` (used by `agon doctor` to detect a
-/// running Ollama)? Any successful response counts; a connection error = down.
+/// Is there a live HTTP server at `url`? Used by `agon doctor` to detect Ollama.
 pub async fn ollama_is_up(url: &str) -> bool {
     reqwest::Client::new().get(url).send().await.is_ok()
 }
 
-/// The models a local Ollama has PULLED (from `/api/tags`), or `None` if Ollama
-/// isn't reachable. Lets the CLI skip an `ollama:<model>` agent whose model
-/// isn't installed instead of racing it to a guaranteed failure.
+/// Models a local Ollama has pulled, or `None` if Ollama isn't reachable.
+/// Lets the CLI skip an `ollama:<model>` agent whose model isn't installed.
 pub async fn ollama_models() -> Option<Vec<String>> {
     #[derive(Deserialize)]
     struct Tags {
@@ -74,9 +71,7 @@ struct ResponseMessage {
 
 /// Send a single prompt to a local Ollama model and return the reply text.
 ///
-/// `stream: false` makes Ollama answer with one JSON object instead of a token
-/// stream — the simplest shape to start from. We'll switch to streaming later,
-/// once agents need to report progress live.
+/// `stream: false` makes Ollama answer with one JSON object instead of a token stream.
 pub async fn chat_once(model: &str, prompt: &str) -> Result<String> {
     let request = ChatRequest {
         model,
@@ -92,7 +87,7 @@ pub async fn chat_once(model: &str, prompt: &str) -> Result<String> {
         .json(&request)
         .send()
         .await
-        .context("could not reach Ollama at localhost:11434 — is `ollama serve` running?")?
+        .context("could not reach Ollama at localhost:11434 - is `ollama serve` running?")?
         .error_for_status()
         .context("Ollama returned an error status (is the model pulled?)")?
         .json::<ChatResponse>()

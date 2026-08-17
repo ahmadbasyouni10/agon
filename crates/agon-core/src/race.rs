@@ -1,10 +1,7 @@
-//! The race — N agents, one task, one worktree each, judged at the finish line.
+//! N agents, one task, one worktree each, judged at the finish line.
 //!
-//! This is where Tokio concurrency earns its keep. Each contender is a
-//! `tokio::spawn`ed task; a `JoinSet` owns them all so we can await "whoever
-//! finishes next" instead of a fixed order. Progress flows to the caller over
-//! an `mpsc` channel — the engine never prints, so a TUI can replace the CLI
-//! later without touching this file (channels are the engine/UI seam).
+//! Each contender is a spawned Tokio task in a `JoinSet`. Progress goes out
+//! over an `mpsc` channel so the engine never prints (CLI and TUI share it).
 
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -41,6 +38,7 @@ fn flaky_reruns() -> u32 {
 
 use crate::agent::{self, AttemptOutcome, Contender};
 use crate::judge::{self, Score};
+use crate::rubric::{self, Rubric};
 use crate::worktree::{self, WorktreeGuard};
 
 /// Everything a race needs. One value in, so adding a knob later doesn't break
@@ -64,6 +62,8 @@ pub struct RaceConfig {
     /// capture). When set, cost capture is enabled and the evolve loop stops
     /// between rounds once cumulative spend reaches it.
     pub budget_usd: Option<f64>,
+    /// LLM quality rubric for full quality ties only. Off by default.
+    pub rubric: Rubric,
 }
 
 /// How the world looked before any agent touched it.
@@ -111,7 +111,7 @@ pub struct Verdict {
     pub score: Score,
     /// Human-readable one-liner from the judge.
     pub explanation: String,
-    /// The agent's actual patch — the product. Empty if it changed nothing.
+    /// The agent's actual patch - the product. Empty if it changed nothing.
     pub patch: String,
     /// Evidence: the tail of the test run in this agent's worktree.
     pub test_tail: String,
@@ -135,7 +135,7 @@ impl RaceOutcome {
         self.verdicts.first()
     }
 
-    /// Total known dollar cost of this round — sums verdicts whose cost we know
+    /// Total known dollar cost of this round - sums verdicts whose cost we know
     /// (0 when cost capture is off, since every cost is then None).
     pub fn spent_usd(&self) -> f64 {
         self.verdicts.iter().filter_map(|v| v.cost_usd).sum()
@@ -144,7 +144,7 @@ impl RaceOutcome {
 
 /// Monotonic per-process race counter. Worktree paths/branches are keyed by
 /// pid AND this sequence number: pid alone collides when two races run in the
-/// SAME process (parallel `cargo test` found this the hard way — two tests
+/// SAME process (parallel `cargo test` found this the hard way - two tests
 /// both claimed `<pid>-agent-0` and corrupted each other's worktrees).
 static RUN_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
@@ -163,7 +163,7 @@ pub async fn run_race(
     run_race_from_base(repo, &base, cfg, events).await
 }
 
-/// Race every agent from an EXPLICIT base commit — used by TDD mode, where the
+/// Race every agent from an EXPLICIT base commit - used by TDD mode, where the
 /// base is HEAD plus auto-generated acceptance tests, not HEAD itself.
 pub async fn run_race_from_base(
     repo: &Path,
@@ -188,7 +188,7 @@ pub async fn run_race_from_base(
     );
 
     // Baseline: run the tests once on the untouched base, in its own throwaway
-    // worktree (the user's checkout may be dirty — the base commit is the
+    // worktree (the user's checkout may be dirty - the base commit is the
     // truth). Now a verdict can distinguish "fixed the broken test" from
     // "everything already passed and this agent changed nothing important".
     let baseline = if cfg.baseline {
@@ -211,14 +211,14 @@ pub async fn run_race_from_base(
 
     // A JoinSet is "a bag of running tasks you can drain in completion order".
     // Each spawned future must be `'static` (it may outlive this stack frame),
-    // which is why everything it captures is moved in as an owned clone —
+    // which is why everything it captures is moved in as an owned clone  -
     // that's the `let repo = repo.to_path_buf()` dance below, and it's the
     // single most common borrow-checker lesson in async Rust.
     //
     // The task yields a `Verdict`, never an error: one contender's infra
     // failure (worktree add failed, ollama down) becomes a last-place verdict,
     // NOT an aborted race that discards the other agents' (possibly winning)
-    // work. Only a genuine panic can drop a contender — handled at the drain.
+    // work. Only a genuine panic can drop a contender - handled at the drain.
     let mut set: JoinSet<Verdict> = JoinSet::new();
     // A semaphore caps how many contenders run at once (see max_parallel).
     let permits = Arc::new(Semaphore::new(max_parallel()));
@@ -249,7 +249,7 @@ pub async fn run_race_from_base(
     }
 
     // Drain in completion order. `join_next` yields Result<Verdict, JoinError>:
-    // an Err means that ONE contender's task panicked — we log and skip it so
+    // an Err means that ONE contender's task panicked - we log and skip it so
     // the race still returns everyone else's verdicts, rather than `?`-ing out.
     let mut verdicts = Vec::new();
     while let Some(joined) = set.join_next().await {
@@ -260,6 +260,7 @@ pub async fn run_race_from_base(
     }
 
     verdicts.sort_by(|a, b| judge::cmp_scores(&a.score, &b.score));
+    rubric::break_quality_ties(&mut verdicts, &cfg.rubric, &cfg.task).await;
     Ok(RaceOutcome {
         base,
         baseline,
@@ -329,7 +330,7 @@ async fn run_one_inner(
 }
 
 /// Run ONE contender against an explicit `task` in its own worktree, then judge
-/// it. Shared by the race (persona task) and synthesis (fusion prompt) — the
+/// it. Shared by the race (persona task) and synthesis (fusion prompt) - the
 /// single place worktree → agent → test/lint/diff → verdict lives.
 // Each parameter is a distinct, non-groupable input; a wrapper struct for two
 // call sites would obscure more than it clarifies.
@@ -370,13 +371,13 @@ pub(crate) async fn attempt_and_judge(
         // Capture the diff BEFORE running tests. Otherwise files the test
         // command creates (.pytest_cache, coverage, *.db, snapshots) get swept
         // into the winning patch by `git add -A` and land in the user's repo on
-        // apply — and inflate the diff-size judging tier. The patch must be
+        // apply - and inflate the diff-size judging tier. The patch must be
         // exactly what the agent wrote, nothing the test run produced.
         let diff = worktree::diff_stats(guard.path(), base).await?;
         let mut report = judge::run_tests(&cfg.test_cmd, guard.path(), cfg.test_timeout).await?;
         // Flaky-test tolerance (opt-in, AGON_TEST_RERUNS): a RED result is
         // rerun; if it flips to GREEN the suite was flaky, so we don't sink an
-        // otherwise-good agent on a fluke. Green is never rerun — a stable pass
+        // otherwise-good agent on a fluke. Green is never rerun - a stable pass
         // is a pass.
         let reruns = flaky_reruns();
         if !report.exit_ok && reruns > 0 {
@@ -403,7 +404,7 @@ pub(crate) async fn attempt_and_judge(
         green: report.as_ref().map(|r| r.exit_ok).unwrap_or(false),
         // Positive evidence of an empty suite: we PARSED the output and it says
         // exactly 0 passed / 0 failed. Unparseable runners (counts == None) are
-        // NOT flagged — we can't claim they ran nothing, only that we can't read them.
+        // NOT flagged - we can't claim they ran nothing, only that we can't read them.
         empty_suite: report
             .as_ref()
             .map(|r| r.counts == Some((0, 0)))
@@ -450,7 +451,7 @@ pub(crate) fn runs_dir() -> Result<PathBuf> {
 }
 
 /// Run the test command once on the untouched `base` commit, in a throwaway
-/// worktree (the user's checkout may be dirty — the base commit is the truth).
+/// worktree (the user's checkout may be dirty - the base commit is the truth).
 /// This is the "what was already broken?" probe. Verify mode calls it up front,
 /// BEFORE spawning any attackers, so a suite that's already red costs one test
 /// run instead of a full billing race.
@@ -505,7 +506,7 @@ mod tests {
     }
 
     /// Build a tiny "project": greeting.txt is wrong, check.sh is its test
-    /// suite. No cargo/pytest needed — the test command is plain sh, so this
+    /// suite. No cargo/pytest needed - the test command is plain sh, so this
     /// integration test is fast and dependency-free.
     async fn init_fixture_repo(dir: &Path) -> Result<()> {
         std::fs::write(dir.join("greeting.txt"), "goodbye\n")?;
@@ -554,6 +555,7 @@ mod tests {
             agent_timeout: Duration::from_secs(20),
             test_timeout: Duration::from_secs(20),
             budget_usd: None,
+            rubric: Rubric::Off,
         };
 
         let (tx, mut rx) = mpsc::channel(64);
@@ -609,6 +611,7 @@ mod tests {
             agent_timeout: Duration::from_secs(20),
             test_timeout: Duration::from_secs(20),
             budget_usd: None,
+            rubric: Rubric::Off,
         };
 
         let (tx, _rx) = mpsc::channel(64);
@@ -629,7 +632,7 @@ mod tests {
 
     /// Regression: one contender that fails at the infrastructure level (its
     /// worktree can't even be created, simulated here by a bogus base commit
-    /// is hard — instead we use an agent whose command is fine but pair it with
+    /// is hard - instead we use an agent whose command is fine but pair it with
     /// a genuinely green one and assert the race still returns BOTH verdicts,
     /// i.e. an error in one lane never aborts the whole race).
     #[tokio::test]
@@ -644,7 +647,7 @@ mod tests {
             agents: vec![
                 custom("good", "printf 'hello agon\\n' > greeting.txt; true"),
                 // A contender whose agent process fails hard (non-zero, no
-                // diff) still produces a verdict — it must not abort the race.
+                // diff) still produces a verdict - it must not abort the race.
                 custom("broken", "exit 3"),
             ],
             test_cmd: "sh check.sh".into(),
@@ -653,6 +656,7 @@ mod tests {
             agent_timeout: Duration::from_secs(20),
             test_timeout: Duration::from_secs(20),
             budget_usd: None,
+            rubric: Rubric::Off,
         };
 
         let (tx, _rx) = mpsc::channel(64);

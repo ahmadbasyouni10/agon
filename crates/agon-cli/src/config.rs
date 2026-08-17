@@ -1,9 +1,8 @@
 //! Configuration: flags > repo `.agon.toml` > global config > built-in defaults.
 //!
-//! The rule is boring on purpose: more specific always wins, and every knob
-//! has a working default so `agon race "task"` needs zero setup. `agon init`
-//! writes the repo file by *detecting* the project type — the "it just knew
-//! my test command" moment is the cheapest good first impression a CLI can buy.
+//! More specific always wins. Every knob has a default so `agon race "task"`
+//! works with zero setup. `agon init` writes the repo file by detecting the
+//! project type.
 
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
@@ -16,18 +15,16 @@ pub const DEFAULT_TEST_CMD: &str = "cargo test";
 pub const DEFAULT_TIMEOUT_SECS: u64 = 300;
 pub const DEFAULT_ROUNDS: u32 = 1;
 
-/// A user-defined agent (a `[providers.<name>]` table). This is how ANY CLI
-/// coding agent — gemini, aider, opencode, cursor-agent, your own script —
-/// becomes a first-class racer (named, rateable, persona-capable) without a
+/// A user-defined agent (`[providers.<name>]`). Any CLI coding agent
+/// (gemini, aider, a script) becomes a named, rateable racer without a
 /// code change, instead of an unnamed `custom:` one-off.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ProviderDef {
-    /// The shell command to run the agent. `{task}` (or `{prompt}`) is replaced
-    /// with the task text (shell-quoted); if neither placeholder appears, the
-    /// task is appended — so `aider --message {task}` and `mytool` both work.
+    /// Shell command to run the agent. `{task}` or `{prompt}` is replaced
+    /// with the task (shell-quoted); if neither appears, the task is appended.
     pub command: String,
-    /// Whether this agent's results feed the per-repo leaderboard. Defaults to
-    /// true: a named provider has a stable identity, like claude/codex.
+    /// Whether results feed the per-repo leaderboard. Defaults to true:
+    /// a named provider has a stable identity, like claude/codex.
     #[serde(default = "default_rateable")]
     pub rateable: bool,
 }
@@ -36,9 +33,9 @@ fn default_rateable() -> bool {
     true
 }
 
-/// What a config FILE may contain. Every field optional — a file that sets
-/// only `test_cmd` is valid and everything else falls through to the next
-/// layer. (`Option` + merge is the whole layering mechanism.)
+/// What a config file may contain. Every field is optional: a file that
+/// sets only `test_cmd` is valid, and the rest falls through. `Option` +
+/// merge is the whole layering mechanism.
 #[derive(Debug, Default, Clone, Serialize, Deserialize)]
 pub struct FileConfig {
     /// Comma-separated agent specs, same syntax as `--agents`.
@@ -50,18 +47,19 @@ pub struct FileConfig {
     /// What happens to a green winner's patch: "never" (save only),
     /// "green-only" (auto-apply when green). The CLI --apply flag overrides.
     pub apply: Option<String>,
-    /// User-defined agents, keyed by name (`[providers.<name>]` tables). A name
-    /// here can also OVERRIDE a built-in (e.g. point `claude` at a different
-    /// model), since the registry is consulted before the built-ins.
+    /// Tie rubric: "off", "claude", or "ollama:<model>".
+    pub rubric: Option<String>,
+    /// User-defined agents, keyed by name. A name here can override a
+    /// built-in (e.g. point `claude` at a different model), since the
+    /// registry is consulted first.
     #[serde(default)]
     pub providers: Option<BTreeMap<String, ProviderDef>>,
 }
 
 impl FileConfig {
-    /// Load a config layer. A MISSING file is `Ok(None)` (that layer just
-    /// doesn't exist); a file that's present but unparseable is `Err` — a typo
-    /// in your config should fail loudly, not be silently ignored and run with
-    /// surprise defaults (a verified footgun).
+    /// Load a config layer. A missing file is `Ok(None)` (that layer is
+    /// absent). A present but unparseable file is `Err`: a typo should fail
+    /// loudly, not silently run with surprise defaults.
     fn load(path: &Path) -> Result<Option<Self>> {
         let text = match std::fs::read_to_string(path) {
             Ok(text) => text,
@@ -91,6 +89,7 @@ impl FileConfig {
             timeout_secs: other.timeout_secs.or(self.timeout_secs),
             rounds: other.rounds.or(self.rounds),
             apply: other.apply.or(self.apply),
+            rubric: other.rubric.or(self.rubric),
             providers,
         }
     }
@@ -105,14 +104,15 @@ pub struct Resolved {
     pub timeout_secs: u64,
     pub rounds: u32,
     pub auto_apply_green: bool,
+    pub rubric: agon_core::rubric::Rubric,
     /// User-defined agents, merged across config layers. Consulted when
     /// resolving an agent name before the built-ins.
     pub providers: BTreeMap<String, ProviderDef>,
 }
 
-/// Merge all layers. `flag_*` params are the CLI flags (None = not passed).
-/// Errors only if a config file exists but is malformed — a missing file is
-/// fine (that layer is simply absent).
+/// Merge all layers. `flag_*` params are the CLI flags (`None` = not passed).
+/// Errors only if a config file exists but is malformed; a missing file is
+/// fine (that layer is absent).
 pub fn resolve(
     repo: &Path,
     flag_agents: Option<String>,
@@ -120,6 +120,7 @@ pub fn resolve(
     flag_lint_cmd: Option<String>,
     flag_timeout: Option<u64>,
     flag_rounds: Option<u32>,
+    flag_rubric: Option<String>,
 ) -> Result<Resolved> {
     let global = match global_config_path() {
         Some(p) => FileConfig::load(&p)?.unwrap_or_default(),
@@ -133,6 +134,7 @@ pub fn resolve(
         timeout_secs: flag_timeout,
         rounds: flag_rounds,
         apply: None,
+        rubric: flag_rubric,
         providers: None,
     };
     let merged = global.or(repo_cfg).or(flags);
@@ -157,12 +159,16 @@ pub fn resolve(
         timeout_secs: merged.timeout_secs.unwrap_or(DEFAULT_TIMEOUT_SECS),
         rounds: merged.rounds.unwrap_or(DEFAULT_ROUNDS),
         auto_apply_green,
+        rubric: match merged.rubric.as_deref() {
+            None => agon_core::rubric::Rubric::Off,
+            Some(s) => agon_core::rubric::Rubric::parse(s)?,
+        },
         providers: merged.providers.unwrap_or_default(),
     })
 }
 
-/// Load ONLY the merged provider registry (for commands like `doctor` that need
-/// the configured agents but not a full race resolve). cwd-relative repo file.
+/// Load only the merged provider registry (for `doctor` and similar).
+/// Repo file is cwd-relative.
 pub fn providers(repo: &Path) -> BTreeMap<String, ProviderDef> {
     let global = global_config_path()
         .and_then(|p| FileConfig::load(&p).ok().flatten())
@@ -202,7 +208,7 @@ pub fn detect(repo: &Path) -> (String, Option<String>, &'static str) {
     } else {
         // Honest fallback: a check script the user writes. Better than
         // guessing wrong and judging every race against a broken command.
-        ("sh check.sh".into(), None, "unknown — edit .agon.toml")
+        ("sh check.sh".into(), None, "unknown - edit .agon.toml")
     }
 }
 
@@ -226,7 +232,8 @@ pub fn init_repo(repo: &Path, force: bool) -> Result<PathBuf> {
     }
     body.push_str(&format!(
         "\n# agents = {DEFAULT_AGENTS:?}\n# rounds = 3\n# apply = \"green-only\"\n\
-         \n# Bring ANY CLI coding agent — it becomes a first-class, rated racer.\n\
+         # rubric = \"off\"  # or claude / ollama:qwen3.5:9b\n\
+         \n# Bring ANY CLI coding agent. It becomes a first-class, rated racer.\n\
          # {{task}} is replaced with the task (shell-quoted); omit it to append.\n\
          # [providers.gemini]\n\
          # command = \"gemini --yolo {{task}}\"\n\
@@ -251,7 +258,16 @@ mod tests {
         .unwrap();
 
         // Flag set → flag wins; flag unset → repo file wins; nothing → default.
-        let r = resolve(tmp.path(), None, Some("pytest -q".into()), None, None, None).unwrap();
+        let r = resolve(
+            tmp.path(),
+            None,
+            Some("pytest -q".into()),
+            None,
+            None,
+            None,
+            None,
+        )
+        .unwrap();
         assert_eq!(r.test_cmd, "pytest -q"); // flag beat the file
         assert_eq!(r.rounds, 5); // file beat the default
         assert_eq!(r.agents, DEFAULT_AGENTS); // default
@@ -271,7 +287,7 @@ mod tests {
              rateable = false\n",
         )
         .unwrap();
-        let r = resolve(tmp.path(), None, None, None, None, None).unwrap();
+        let r = resolve(tmp.path(), None, None, None, None, None, None).unwrap();
         assert_eq!(r.providers.len(), 2);
         assert_eq!(r.providers["gemini"].command, "gemini --yolo {task}");
         assert!(r.providers["gemini"].rateable, "defaults to rateable");
@@ -285,7 +301,7 @@ mod tests {
     fn malformed_config_errors_instead_of_silently_defaulting() {
         let tmp = tempfile::tempdir().unwrap();
         std::fs::write(tmp.path().join(".agon.toml"), "test_cmd = \"unterminated").unwrap();
-        assert!(resolve(tmp.path(), None, None, None, None, None).is_err());
+        assert!(resolve(tmp.path(), None, None, None, None, None, None).is_err());
     }
 
     #[test]
