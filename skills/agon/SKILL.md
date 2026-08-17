@@ -3,7 +3,7 @@ name: agon
 description: Race AI coding agents (claude, codex, local ollama) on a task in the current repo via the agon CLI; judge by real tests, iterate rounds, review/apply the winning patch. Use when the user types /agon or asks to "race agents" on a task.
 ---
 
-# /agon — drive the Agon race engine from Claude Code
+# /agon: drive the Agon race engine from Claude Code
 
 Agon is a Rust CLI (`agon`) that races N coding agents on one task, each in an
 isolated git worktree, judged by the repo's real test suite. You are the
@@ -27,9 +27,9 @@ build it yourself unless they ask.
    test command) and show the user what it detected.
 2. Run with JSON output; progress streams to stderr, the result is JSON on stdout:
    `agon race "<task>" --json [--rounds 3] [--agents ...]`
-   - Default agents are `claude,ollama:qwen3.5:9b`. The `claude` agent spends
-     the user's Claude subscription credits — if the task looks trivial, offer
-     `--agents ollama:qwen3.5:9b` (free, needs `ollama serve`) first.
+   - Default agents are `claude,ollama:qwen3.5:9b`. Pin a Claude model with
+     `claude:sonnet` / `claude:opus`. The `claude` agent spends subscription
+     credits; for trivial tasks offer `--agents ollama:qwen3.5:9b` first.
    - Use `--rounds 3` when the task likely needs iteration; 1 for mechanical fixes.
      A single round that ends red will itself suggest rerunning with --rounds.
 3. Parse the JSON: `outcome.verdicts` is ranked best-first; each has `agent`,
@@ -49,14 +49,14 @@ build it yourself unless they ask.
 ## Context across follow-ups
 
 This is the point of /agon over the raw CLI: when the user says "now also
-handle X" or "that broke Y", craft the next race's task string yourself —
+handle X" or "that broke Y", craft the next race's task string yourself:
 include what the previous winner did and what must change. Keep tasks specific
 and testable; if no test captures the ask, offer to write one FIRST (a race is
 only as good as its judge).
 
 ## Other commands
 
-- `agon leaderboard` — skill ratings across all races on this machine.
-- `agon race --tui ...` — interactive full-screen cockpit; suggest the user
+- `agon leaderboard`: skill ratings across all races on this machine.
+- `agon race --tui ...`: interactive full-screen cockpit; suggest the user
   run this themselves in their terminal (don't launch it from a tool call).
 - History lives at `~/.agon/history.jsonl` (jq-able).

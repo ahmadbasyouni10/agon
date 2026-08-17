@@ -5,14 +5,12 @@
 .env
 .DS_Store
 
-# Local-only planning notes — not pushed
+# Local-only planning notes (not published)
 /SPEC.md
 /DECISIONS.md
 /RESEARCH.md
 /CLAUDE.md
 /AGENTS.md
-
-# Personal learning/planning notes — local only
 /CATCHUP.md
 /LEARN.md
 /ROADMAP.md

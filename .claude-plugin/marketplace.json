@@ -1,6 +1,6 @@
 {
   "name": "agon",
-  "description": "Agon — race AI coding agents on one task, judged by your real test suite.",
+  "description": "Agon: race AI coding agents on one task, judged by your real test suite.",
   "owner": {
     "name": "Ahmad Basyouni"
   },
