@@ -1,7 +1,6 @@
-//! Bench mode: run a gauntlet of tasks across your agents on THIS repo, then
-//! report which model actually wins here — the leaderboard grown into a
-//! decision tool ("on this codebase, claude wins refactors, qwen is fine for
-//! docs"). You supply the tasks; agon races each and aggregates the results.
+//! Bench mode: race a list of tasks on this repo and tally who wins.
+//!
+//! You supply the tasks; we race each one and aggregate wins and greens.
 
 use std::collections::BTreeMap;
 
@@ -41,10 +40,8 @@ pub fn tally(outcomes: &[RaceOutcome]) -> BenchReport {
 
     for outcome in outcomes {
         if let Some(w) = outcome.winner() {
-            // A "win" requires an actually-verified GREEN, not merely ranking
-            // first: `winner()` is the least-bad verdict, which on a task nobody
-            // passed is a red or crashed attempt. Crediting that would let an
-            // agent that never passed anything top the board.
+            // winner() is least-bad, so a task nobody passed would otherwise
+            // credit a red/crashed attempt as a win.
             if w.score.green && !w.score.empty_suite {
                 ensure(&mut m, &w.agent);
                 m.get_mut(&w.agent).unwrap().wins += 1;
@@ -128,14 +125,12 @@ mod tests {
         assert_eq!(qwen.wins, 0);
         assert_eq!(qwen.greens, 1);
         assert_eq!(qwen.races, 2);
-        // Best-first ordering: claude leads.
         assert_eq!(report.tallies[0].agent, "claude");
     }
 
     #[test]
     fn a_task_nobody_passed_credits_no_win() {
-        // Both red: winner() is the least-bad verdict, but nobody actually
-        // passed, so no win is credited — only races (and zero greens).
+        // Both red: winner() is least-bad, but nobody passed, so no win.
         let outcomes = vec![outcome(vec![
             verdict("claude", false),
             verdict("qwen", false),

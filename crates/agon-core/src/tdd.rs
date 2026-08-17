@@ -1,7 +1,6 @@
-//! TDD-oracle mode: for greenfield tasks with no tests, one agent writes the
-//! acceptance tests FIRST, then everyone races to pass them. This keeps agon's
-//! deterministic test judge even when there's nothing to test yet ("build me X"
-//! becomes "make these tests pass").
+//! TDD-oracle: one agent writes acceptance tests first, then everyone races to pass them.
+//!
+//! Keeps the deterministic test judge when the task is greenfield ("build me X").
 
 use std::path::{Path, PathBuf};
 use std::time::Duration;
@@ -15,7 +14,7 @@ use crate::worktree::{self, WorktreeGuard};
 
 /// Per-process counter so two concurrent TDD authors never claim the same
 /// worktree path/branch. pid alone collides when two run in one process
-/// (parallel `cargo test` proves it) — the same lesson as race's RUN_SEQ.
+/// (parallel `cargo test` proves it). Same idea as race's RUN_SEQ.
 static AUTHOR_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
 /// The product of authoring tests: a base commit (HEAD + tests) the race runs
@@ -31,8 +30,8 @@ pub struct TestScaffold {
 }
 
 /// Have `author` write failing acceptance tests for `task`, commit them, and
-/// return the scaffold. The agent is told to write ONLY tests (no
-/// implementation), so the race has real work to do.
+/// return the scaffold. The agent is told to write tests only, so the race
+/// still has implementation work to do.
 pub async fn author_tests(
     repo: &Path,
     author: &AgentSpec,
@@ -49,7 +48,7 @@ pub async fn author_tests(
     let guard = WorktreeGuard::create(repo, &wt_path, &branch, &head).await?;
 
     let prompt = agent::styled_task(&format!(
-        "Write ACCEPTANCE TESTS ONLY for this task — do NOT implement it. The tests \
+        "Write ACCEPTANCE TESTS ONLY for this task - do NOT implement it. The tests \
          must FAIL now (the feature doesn't exist yet) and pass once it's built. Use \
          the project's existing test framework and layout so `{test_cmd}` runs them.\n\n\
          TASK:\n{task}"
@@ -63,8 +62,7 @@ pub async fn author_tests(
         );
     }
 
-    // Capture the tests (diff_stats also stages them), then commit inside the
-    // worktree so the resulting commit can serve as the race's base.
+    // diff_stats stages them; commit so the result can be the race's base.
     let diff = worktree::diff_stats(guard.path(), &head).await?;
     anyhow::ensure!(!diff.patch.is_empty(), "the test author wrote no files");
     let commit = Command::new("git")
@@ -87,18 +85,15 @@ pub async fn author_tests(
         "committing acceptance tests failed: {}",
         String::from_utf8_lossy(&commit.stderr).trim()
     );
-    // The worktree's HEAD is now the tests commit; it lives in the shared object
-    // store, so race worktrees can branch from it even after this guard drops.
+    // Tests commit lives in the shared object store, so races can branch from it after Drop.
     let tests_base = worktree::head_sha(guard.path()).await?;
 
-    // The tests MUST fail against unmodified HEAD — the feature doesn't exist
-    // yet. A suite that's already green here verified nothing (the author wrote
-    // trivial or misdirected tests), which would make the race a walkover and
-    // "apply" write unearned code. Reject it now rather than mint a false GREEN.
+    // Tests must fail against unmodified HEAD. Already-green means the author
+    // wrote trivial tests, which would make the race a walkover.
     let baseline = judge::run_tests(test_cmd, guard.path(), timeout).await?;
     anyhow::ensure!(
         !baseline.exit_ok,
-        "the authored tests already PASS on the untouched code — they don't test the \
+        "the authored tests already PASS on the untouched code - they don't test the \
          new feature (nothing for the race to build). Rephrase the task or let the \
          author target the missing behavior.\n\n{}",
         baseline.tail
@@ -155,9 +150,7 @@ mod tests {
         )
         .await?;
 
-        // A scripted "author" that writes an acceptance test which FAILS on the
-        // untouched code (the feature file doesn't exist yet) — exactly what a
-        // real TDD author must produce.
+        // Writes a test that fails on untouched code (feature file doesn't exist yet).
         let author = AgentSpec::Custom {
             name: "author".into(),
             command: "printf 'test -f feature.txt\\n' > acceptance_test.sh; true".into(),
@@ -173,10 +166,8 @@ mod tests {
 
         assert!(scaffold.tests_patch.contains("acceptance_test.sh"));
         assert!(scaffold.tests_lines >= 1);
-        // The tests_base commit exists and differs from the original HEAD.
         let head = worktree::head_sha(&repo).await?;
         assert_ne!(scaffold.tests_base, head, "tests_base is a new commit");
-        // A worktree can branch from tests_base and sees the test file.
         let wt = tmp.path().join("check");
         let branch = "agon/tdd-check";
         let guard = WorktreeGuard::create(&repo, &wt, branch, &scaffold.tests_base).await?;
@@ -207,7 +198,7 @@ mod tests {
         )
         .await?;
 
-        // An author that writes a trivially-passing test — verifies nothing.
+        // Trivially-passing test: verifies nothing.
         let author = AgentSpec::Custom {
             name: "author".into(),
             command: "printf 'true\\n' > acceptance_test.sh; true".into(),

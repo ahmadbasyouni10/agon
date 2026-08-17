@@ -1,34 +1,23 @@
-//! Emergency cleanup registries for abrupt exits (Ctrl-C, signals).
+//! Emergency cleanup for Ctrl-C and other signals that skip Drop.
 //!
-//! Normally RAII handles everything: `WorktreeGuard::drop` removes worktrees,
-//! and a timed out agent's process group is killed on the timeout path. But on
-//! a SIGINT (Ctrl-C) the process can exit WITHOUT running any `Drop`, and
-//! because agents are spawned into their OWN process groups, the terminal's
-//! Ctrl-C never reaches them, they keep running and will
-//! keep spending my subscription.
-//!
-//! So every in flight child process group and worktree registers itself here
-//! while alive and unregisters when cleaned up normally. A Ctrl-C handler calls
-//! [`reap_all`] to kill and remove whatever is still registered.
-//!
-//! Concurrency note: these run from `tokio::signal::ctrl_c()`, a normal async
-//! task, not a raw signal handler, so taking a `Mutex` here is safe (we are
-//! not inside an async signal unsafe context).
+//! Agents run in their own process groups, so a terminal Ctrl-C never reaches
+//! them and they keep burning credits. Live groups and worktrees register here;
+//! the handler calls [`reap_all`]. Safe to lock: this runs from
+//! `tokio::signal::ctrl_c()`, not a raw signal handler.
 
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 
-// `Vec::new()` is a const fn, so these initialize without lazy machinery.
+// Vec::new() is const, so no lazy_static needed.
 static LIVE_GROUPS: Mutex<Vec<u32>> = Mutex::new(Vec::new());
 static LIVE_WORKTREES: Mutex<Vec<(PathBuf, PathBuf, String)>> = Mutex::new(Vec::new());
 
-/// Lock helper that recovers from a poisoned mutex (a thread panicked while
-/// holding it) instead of panicking again — cleanup must be robust.
+/// Recover from a poisoned mutex instead of panicking again. Cleanup has to be robust.
 fn lock<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
     m.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
 }
 
-/// Record a live child process group (== the leader's pid). Call right after
+/// Record a live child process group (the leader's pid). Call right after
 /// spawning a `process_group(0)` child.
 pub fn register_group(pgid: u32) {
     lock(&LIVE_GROUPS).push(pgid);
@@ -60,7 +49,7 @@ pub fn reap_all() {
     }
 }
 
-/// How many process groups are currently registered (tests)
+/// How many process groups are currently registered. For tests.
 pub fn live_group_count() -> usize {
     lock(&LIVE_GROUPS).len()
 }

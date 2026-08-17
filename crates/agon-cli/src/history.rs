@@ -1,8 +1,7 @@
-//! Run history — one JSON line per race, appended to `~/.agon/history.jsonl`.
+//! Run history: one JSON line per race, appended to `~/.agon/history.jsonl`.
 //!
-//! Two consumers: humans (`grep`/`jq` your past races) and the ratings system
-//! (every record is a rated match result). JSONL because append-only never
-//! corrupts on crash and needs no database — one line, one fact, forever.
+//! Humans grep/jq it; ratings treat each record as a match result. JSONL
+//! because append-only never corrupts on crash and needs no database.
 
 use std::path::PathBuf;
 
@@ -12,7 +11,7 @@ use serde::Serialize;
 
 #[derive(Serialize)]
 struct HistoryRecord<'a> {
-    /// Seconds since the Unix epoch — universal, timezone-free.
+    /// Seconds since the Unix epoch (timezone-free).
     ts: u64,
     repo: String,
     task: &'a str,
@@ -28,8 +27,8 @@ struct RankedEntry<'a> {
     explanation: &'a str,
 }
 
-/// Append one race to the history log. Failing to record history must never
-/// fail the race itself — the caller decides whether to surface the error.
+/// Append one race to the history log. A history failure must never fail
+/// the race; the caller decides whether to surface the error.
 pub fn append(
     repo: &std::path::Path,
     task: &str,

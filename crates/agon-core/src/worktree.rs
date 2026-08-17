@@ -1,26 +1,15 @@
 //! Isolated git worktrees, one per racing agent.
 //!
-//! A worktree is like a second working directory attached to the same repo, it
-//! has its own files, branch, and index but shares the one `.git` object store,
-//! which is like history for the repo showing commits, etc.
-//! so creating one is cheap (no history is copied). That isolation is what lets
-//! N agents edit the same repo at once without colliding.
+//! Each worktree has its own files and branch but shares the repo's object store,
+//! so creating one is cheap. That's how N agents can edit the same repo at once.
 //!
-//! I am using `git` binary (with `tokio::process`) to run commands
-//! instead of `git2` crate, bc `git2::Worktree` is `!Send + !Sync` and would fight a
-//! design whose whole point is running things in parallel. Send is when
-//! you can move a value between threads, Sync is when you can share a value between threads.
-//! And we can't do neither of these things with git2 crate
-
+//! We shell out to `git` via `tokio::process` instead of `git2`, because
+//! `git2::Worktree` is `!Send + !Sync` and wouldn't work with parallel races.
 use anyhow::{bail, Context, Result};
 use std::path::{Path, PathBuf};
 use tokio::process::Command;
 
-/// PathBuf is a type that represents a path to a file or dir so this can work across operating systems
-/// WorkTreeGuard is a RAII (Resource Acquisition Is Initialization) pattern
-/// create() acquires a git worktree and branch and stores it in the struct
-/// drop removes that worktree and branch when the struct goes out of scope
-/// doesnt have base field bc not needed when cleanup is called
+/// Owns a git worktree and its branch; Drop removes both.
 pub struct WorktreeGuard {
     repo: PathBuf,
     worktree_path: PathBuf,
@@ -28,9 +17,8 @@ pub struct WorktreeGuard {
 }
 
 impl WorktreeGuard {
-    /// Add a worktree of `repo` at `worktree_path`, checked out to a new `branch` that
-    /// starts at `base` (a commit such as a SHA or `"HEAD"`).
-    /// Starting every agent from the same `base` is what makes the race fair.
+    /// Add a worktree of `repo` at `worktree_path` on a new `branch` starting at `base`.
+    /// Same `base` for every agent is what makes the race fair.
     pub async fn create(
         repo: &Path,
         worktree_path: &Path,
@@ -52,13 +40,10 @@ impl WorktreeGuard {
                 String::from_utf8_lossy(&output.stderr).trim()
             );
         }
-        // Register for emergency cleanup: if a signal (Ctrl-C) kills the
-        // process before this guard's Drop runs, the handler still removes it.
+        // So Ctrl-C can still remove this if Drop never runs.
         crate::cleanup::register_worktree(repo, worktree_path, branch);
 
-        // Return owned copies so the guard doesn't depend on the caller's
-        // PathBufs/Strings still being alive. Borrows in the struct would tie
-        // the guard's lifetime to whoever created it.
+        // Own the paths so the guard isn't tied to the caller's lifetimes.
         Ok(Self {
             repo: repo.to_path_buf(),
             worktree_path: worktree_path.to_path_buf(),
@@ -66,10 +51,7 @@ impl WorktreeGuard {
         })
     }
 
-    /// this returns a reference to the worktree_path
-    /// bc we want to return a reference to the worktree_path
-    /// so the caller can use it to access the worktree_path
-    /// since the fields in the struct are private
+    /// Worktree directory.
     pub fn path(&self) -> &Path {
         &self.worktree_path
     }
@@ -77,25 +59,19 @@ impl WorktreeGuard {
 
 impl Drop for WorktreeGuard {
     fn drop(&mut self) {
-        // `Drop` is synchronous and can't `.await` or return an error, so we use
-        // the blocking std::process here and only log on failure. The Tokio
-        // `Command` can't be awaited from inside `drop`.
+        // Drop can't .await, so cleanup uses blocking std::process.
         cleanup(&self.repo, &self.worktree_path, &self.branch);
-        // cleanup() talks to git: removes the directory + branch (git's real
-        // worktree). unregister_worktree() only clears agon's in memory
-        // Ctrl-C list (cleanup.rs) so reap_all() won't retry an already gone
-        // worktree. prune() at race startup is separate, it fixes git's own
-        // stale bookkeeping, not agon's list.
+        // git cleanup first; then drop this from the Ctrl-C registry so reap_all
+        // doesn't retry a worktree that's already gone.
         crate::cleanup::unregister_worktree(&self.worktree_path);
     }
 }
 
-/// Best effort removal of a worktree and its branch.
-/// Used by `Drop` and to sweep leftovers from a previous crashed run. Errors are
-/// deliberately ignored: if the worktree is already gone there's nothing to do.
+/// Best-effort removal of a worktree and its branch.
+/// Used by `Drop` and to sweep leftovers from a crashed run. Errors are ignored:
+/// if the worktree is already gone there's nothing to do.
 pub fn cleanup(repo: &Path, worktree_path: &Path, branch: &str) {
-    // Output is silenced because "nothing to remove" is a normal outcome (e.g.
-    // sweeping before the very first run), and we don't want that noise.
+    // "nothing to remove" is a normal outcome (e.g. first-run sweep).
     let _ = std::process::Command::new("git")
         .current_dir(repo)
         .args(["worktree", "remove", "--force"])
@@ -111,7 +87,7 @@ pub fn cleanup(repo: &Path, worktree_path: &Path, branch: &str) {
         .status();
 }
 
-/// Capture the repo's current commit, so every agent starts from identical state.
+/// Current HEAD, so every agent starts from the same commit.
 pub async fn head_sha(repo: &Path) -> Result<String> {
     let output = Command::new("git")
         .current_dir(repo)
@@ -131,8 +107,8 @@ pub async fn head_sha(repo: &Path) -> Result<String> {
     Ok(sha.trim().to_string())
 }
 
-/// Reap stale worktree bookkeeping (entries whose directories were deleted out
-/// from under git). Cheap to run at startup to recover from a crashed run.
+/// Drop stale worktree bookkeeping (dirs deleted out from under git).
+/// Cheap to run at startup after a crash.
 pub async fn prune(repo: &Path) -> Result<()> {
     let status = Command::new("git")
         .current_dir(repo)
@@ -149,18 +125,15 @@ pub async fn prune(repo: &Path) -> Result<()> {
 
 /// What an agent changed in its worktree, relative to the shared base commit.
 pub struct DiffStats {
-    /// Added + removed lines across all files, answer how invasive was this
-    /// number the judge uses as a tie breaker.
+    /// Added + removed lines. Judge uses this as a tie breaker.
     pub changed_lines: u64,
-    /// The full patch (`git diff` text). This is the actual product of a race:
-    /// the winner's patch is what the user applies to their real checkout.
+    /// Full `git diff` text. The winner's patch is what the user applies.
     pub patch: String,
 }
 
 /// Measure everything the agent did in `workdir` since `base`.
-/// We `git add -A` first: brand-new files an agent created are invisible to
-/// `git diff` until they're tracked, and "the fix was a new file" is common.
-/// Staging inside a throwaway worktree is harmless, the branch dies with it.
+/// `git add -A` first: new files are invisible to `git diff` until tracked,
+/// and "the fix was a new file" is common. Staging in a throwaway worktree is fine.
 pub async fn diff_stats(workdir: &Path, base: &str) -> Result<DiffStats> {
     let add = Command::new("git")
         .current_dir(workdir)
@@ -175,8 +148,7 @@ pub async fn diff_stats(workdir: &Path, base: &str) -> Result<DiffStats> {
         );
     }
 
-    // --numstat prints "added<TAB>removed<TAB>path" per file
-    // machine-readable, unlike the human-oriented --stat.
+    // --numstat is "added<TAB>removed<TAB>path" per file, easier to parse than --stat.
     let numstat = Command::new("git")
         .current_dir(workdir)
         .args(["diff", "--cached", "--numstat", base])
@@ -211,8 +183,7 @@ pub async fn diff_stats(workdir: &Path, base: &str) -> Result<DiffStats> {
     })
 }
 
-/// The repo's worktrees, one per line (`git worktree list`). Used for the demo
-/// and tests.
+/// The repo's worktrees, one per line (`git worktree list`).
 pub async fn list(repo: &Path) -> Result<String> {
     let output = Command::new("git")
         .current_dir(repo)
@@ -281,7 +252,7 @@ mod tests {
                 list(&repo).await?.contains("agent-0"),
                 "new worktree should appear in `git worktree list`"
             );
-        } // guard dropped here, its Drop removes the worktree + branch
+        } // Drop removes the worktree + branch
 
         assert!(!wt.exists(), "worktree directory should be gone after drop");
         Ok(())

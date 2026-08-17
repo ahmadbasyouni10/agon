@@ -1,23 +1,8 @@
-//! Applying a local model's answer to the worktree.
+//! Apply a local model's reply to a worktree as whole-file `<file>` blocks.
 //!
-//! A chat model can only return *text*, so we need a contract for how that text
-//! becomes file edits. We use the simplest possible one — whole-file blocks:
-//!
-//! ```text
-//! <file path="src/lib.rs">
-//! ...the complete new contents of that file...
-//! </file>
-//! ```
-//!
-//! Whole-file replacement (instead of unified diffs) is deliberate: small local
-//! models frequently emit diffs with wrong line numbers/context that `git apply`
-//! rejects, but they can usually reproduce a full small file correctly. The
-//! trade-off: this protocol suits small tasks and
-//! small files, which is exactly Agon's starting scope.
-//!
-//! SECURITY: agent output is untrusted. A malicious or confused
-//! model could say `path="../../.ssh/authorized_keys"` — so every path is
-//! validated to stay inside the worktree before we write anything.
+//! Small local models botch unified diffs (wrong line numbers), but they can
+//! usually rewrite a small file. Agent output is untrusted: every path is
+//! checked so it cannot escape the worktree (`../../.ssh/authorized_keys`).
 
 use std::path::{Component, Path, PathBuf};
 
@@ -32,14 +17,10 @@ pub struct FileBlock {
 
 /// Extract every `<file path="...">...</file>` block from a model reply.
 ///
-/// Anything outside the blocks (the model's prose, its "Sure! Here's the fix:")
-/// is ignored on purpose — models love to narrate, and fighting that with
-/// prompting alone is a losing game. Parsing line-by-line keeps this dependency
-/// -free and easy to reason about (no regex crate needed).
+/// Prose outside the blocks is ignored. Line-by-line so we don't need a regex crate.
 pub fn parse_file_blocks(reply: &str) -> Result<Vec<FileBlock>> {
     let mut blocks = Vec::new();
-    // `Option<(path, lines)>` is a tiny state machine: `None` = outside a block,
-    // `Some` = inside one, accumulating lines until the closing tag.
+    // None = outside a block, Some = accumulating lines until </file>.
     let mut open: Option<(PathBuf, Vec<&str>)> = None;
 
     for line in reply.lines() {
@@ -56,7 +37,7 @@ pub fn parse_file_blocks(reply: &str) -> Result<Vec<FileBlock>> {
             let Some((path, lines)) = open.take() else {
                 bail!("</file> without a matching <file> tag");
             };
-            // Files end with a trailing newline by convention (rustfmt, POSIX).
+            // Trailing newline by convention (rustfmt, POSIX).
             let mut contents = lines.join("\n");
             contents.push('\n');
             blocks.push(FileBlock { path, contents });
@@ -76,12 +57,8 @@ pub fn parse_file_blocks(reply: &str) -> Result<Vec<FileBlock>> {
 
 /// Write the blocks into `workdir`, creating parent directories as needed.
 ///
-/// `validate_relative` already rejects `..`/absolute paths as STRINGS, but a
-/// pre-existing symlink inside the worktree (`link -> /etc`, then a block for
-/// `link/passwd`) would resolve outside the worktree at write time. So we also
-/// enforce containment against the REAL filesystem: canonicalize the parent
-/// after creating it and confirm it's still under the worktree, and never
-/// clobber a path whose final component is itself a symlink.
+/// String checks already reject `..`, but a symlink inside the worktree can
+/// still resolve outside. Canonicalize the parent and refuse symlink targets.
 pub fn apply_file_blocks(workdir: &Path, blocks: &[FileBlock]) -> Result<()> {
     let root = workdir
         .canonicalize()
@@ -101,8 +78,7 @@ pub fn apply_file_blocks(workdir: &Path, blocks: &[FileBlock]) -> Result<()> {
                 );
             }
         }
-        // Refuse to write THROUGH a symlink at the final component too (it
-        // could point anywhere even if its parent dir is contained).
+        // Final component can be a symlink even if the parent dir is contained.
         if let Ok(meta) = std::fs::symlink_metadata(&target) {
             if meta.file_type().is_symlink() {
                 bail!("refusing to overwrite a symlink: {}", block.path.display());
@@ -114,12 +90,9 @@ pub fn apply_file_blocks(workdir: &Path, blocks: &[FileBlock]) -> Result<()> {
     Ok(())
 }
 
-/// Reject any path that could escape the worktree.
+/// Reject paths that could escape the worktree.
 ///
-/// `Component` is how Rust decomposes a path (`ParentDir` is `..`, `RootDir` is
-/// a leading `/`). Checking components — not the raw string — means tricks like
-/// `foo/../../etc/passwd` are caught even though the string doesn't *start*
-/// with anything suspicious.
+/// Check `Component`s, not the raw string, so `foo/../../etc/passwd` is caught.
 fn validate_relative(path: &Path) -> Result<PathBuf> {
     if path.components().any(|c| {
         matches!(
@@ -194,8 +167,7 @@ Hope that helps!"#;
     #[test]
     #[cfg(unix)]
     fn refuses_to_escape_via_a_symlink() {
-        // Worktree contains `link -> outside`. A block for `link/pwned` must
-        // NOT write into the outside dir (string validation can't catch this).
+        // Worktree has `link -> outside`. A block for `link/pwned` must not write there.
         let tmp = tempfile::tempdir().unwrap();
         let work = tmp.path().join("work");
         let outside = tmp.path().join("outside");

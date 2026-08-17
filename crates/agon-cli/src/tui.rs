@@ -1,20 +1,9 @@
-//! The cockpit — a full-screen terminal UI (`agon race --tui`).
+//! Full-screen terminal UI for `agon race --tui`.
 //!
-//! "TUI" = Terminal User Interface: it runs INSIDE your terminal window (like
-//! htop or lazygit), not in a browser and not as a desktop app. Two screens:
-//!
-//! 1. LIVE: agents racing in real time — status per agent, round banner,
-//!    elapsed clock. Fed by the same `RaceEvent` channel the plain CLI prints;
-//!    the engine cannot tell the difference (that seam again).
-//! 2. REVIEW: the podium. Scroll through contenders (↑/↓), read each one's
-//!    actual diff and test evidence in the right pane (j/k to scroll), and
-//!    apply ANY contender's patch — not just the winner's — with `a` then `y`.
-//!    Applying a RED contender asks for confirmation twice as loudly.
-//!
-//! Design note: input uses `crossterm::event::poll` with a 50ms budget inside
-//! the render loop. Blocking for ≤50ms in an async fn is a deliberate,
-//! documented sin — an EventStream would be pure-async, but this is simpler
-//! and the race itself runs on other tasks, so nothing important stalls.
+//! Live screen watches the race; review lets you scroll diffs and apply
+//! any contender's patch. Input polls with a 50ms budget inside the render
+//! loop: blocking that long in an async fn is deliberate. The race runs
+//! on other tasks, so nothing important stalls.
 
 use std::collections::BTreeMap;
 use std::path::Path;
@@ -31,10 +20,8 @@ use ratatui::text::{Line, Span};
 use ratatui::widgets::{Block, Borders, List, ListItem, ListState, Paragraph, Wrap};
 use tokio::sync::mpsc;
 
-/// The World-Cup-broadcast palette. Color always means something here — one
-/// accent (pitch green) for "alive", green/red for results, gold/silver/bronze
-/// only on the podium; everything else is neutral ink/muted/rail. Truecolor
-/// when the terminal supports it, else 256-color fallbacks.
+/// Colors: pitch green for "alive", green/red for results, gold/silver/bronze
+/// on the podium. Truecolor when the terminal supports it, else 256-color.
 mod theme {
     use super::OnceLock;
     use ratatui::style::Color;
@@ -84,7 +71,7 @@ mod theme {
     pub fn rail() -> Color {
         pick((70, 76, 88), 240)
     }
-    /// Braille spinner — the single animation in the whole UI.
+    /// Braille spinner frames.
     pub const SPINNER: &[char] = &['⠋', '⠙', '⠹', '⠸', '⠼', '⠴', '⠦', '⠧', '⠇', '⠏'];
     /// Podium color for rank 0/1/2, else neutral ink.
     pub fn podium(rank: usize) -> Color {
@@ -97,15 +84,15 @@ mod theme {
     }
 }
 
-/// What the user did in the review screen — main() records it in history.
+/// What the user did in the review screen. `main` records it in history.
 pub struct TuiResult {
     pub outcome: RaceOutcome,
     pub rounds_run: usize,
     pub applied_agent: Option<String>,
 }
 
-/// Which screen we're on plus its state. One enum, so the render/input code
-/// can't ever be on both screens at once — invalid states unrepresentable.
+/// Which screen we're on plus its state. One enum so we can't be on both
+/// screens at once.
 enum Screen {
     Live,
     Review {
@@ -127,7 +114,7 @@ struct AgentRow {
 enum RowKind {
     /// A non-agent note (baseline, round result).
     Note,
-    /// Agent working — carries when it started, for a live elapsed timer.
+    /// Agent working. Carries when it started, for a live elapsed timer.
     Running(Instant),
     /// Agent finished editing; the judge is running its tests.
     Judging,
@@ -135,14 +122,14 @@ enum RowKind {
     Done(Option<bool>),
 }
 
-/// Everything the UI knows. Only ever mutated in the main loop — no locks.
+/// Everything the UI knows. Only mutated in the main loop, so no locks.
 struct App {
     task: String,
     round_banner: String,
     /// agent name → lane. BTreeMap keeps rows in a stable order.
     live_rows: BTreeMap<String, AgentRow>,
     started: Instant,
-    /// Frame counter, advanced each draw — drives the spinner.
+    /// Frame counter, advanced each draw. Drives the spinner.
     tick: u64,
     screen: Screen,
     outcome: Option<RaceOutcome>,
@@ -152,10 +139,9 @@ struct App {
 /// Run the full TUI session. Returns None if the user quit mid-race.
 pub async fn run(repo: &Path, cfg: RaceConfig, max_rounds: u32) -> Result<Option<TuiResult>> {
     let mut terminal = ratatui::init();
-    // Whatever happens (success, error, ?-return), restore the terminal —
-    // a TUI that exits without restoring leaves the shell unusable. This is
-    // the same RAII idea as WorktreeGuard, done manually because we need the
-    // result out.
+    // Restore the terminal even on error: a TUI that exits without restoring
+    // leaves the shell unusable. Same RAII idea as WorktreeGuard, done
+    // manually because we need the result out.
     let result = run_inner(&mut terminal, repo, cfg, max_rounds).await;
     ratatui::restore();
     result
@@ -170,8 +156,7 @@ async fn run_inner(
     let (tx, mut rx) = mpsc::channel::<RaceEvent>(256);
     let task_text = cfg.task.clone();
 
-    // The engine runs as its own tokio task; the TUI only ever sees events
-    // and, at the end, the outcome. Spawn whichever shape was asked for.
+    // Engine on its own task; the TUI only sees events and the final outcome.
     let repo_owned = repo.to_path_buf();
     let engine: tokio::task::JoinHandle<Result<(RaceOutcome, usize)>> = if max_rounds <= 1 {
         tokio::spawn(async move { race::run_race(&repo_owned, cfg, tx).await.map(|o| (o, 1)) })
@@ -188,9 +173,8 @@ async fn run_inner(
         })
     };
 
-    // Wrapped in Option so the finished handle can be MOVED out (awaited)
-    // exactly once from inside the loop — `take()` makes "already consumed"
-    // a state the type system tracks instead of a bug.
+    // Option so we can `take()` the handle and await it exactly once from
+    // inside the loop. "Already consumed" is then a type-system state.
     let mut engine = Some(engine);
 
     let mut app = App {
@@ -209,19 +193,17 @@ async fn run_inner(
     };
 
     loop {
-        // 1) Drain engine events without blocking (try_recv, not recv —
-        //    the loop must keep rendering even when nothing is happening).
+        // try_recv, not recv: the loop must keep rendering even when idle.
         while let Ok(ev) = rx.try_recv() {
             apply_event(&mut app, ev);
         }
 
-        // 2) Engine finished? Collect the outcome and switch screens.
         if engine.as_ref().map(|e| e.is_finished()).unwrap_or(false) {
-            // Drain any last events that raced with completion.
+            // Drain events that raced with completion.
             while let Ok(ev) = rx.try_recv() {
                 apply_event(&mut app, ev);
             }
-            // A finished JoinHandle awaits instantly; ?? unwraps panic + error.
+            // Finished JoinHandle awaits instantly; ?? unwraps panic + error.
             let (outcome, rounds_run) = engine.take().expect("checked above").await??;
             app.outcome = Some(outcome);
             app.rounds_run = rounds_run;
@@ -234,14 +216,12 @@ async fn run_inner(
             };
         }
 
-        // 3) Render the current screen. Advance the spinner each frame.
         app.tick = app.tick.wrapping_add(1);
         terminal.draw(|frame| match &app.screen {
             Screen::Live => draw_live(frame, &app),
             Screen::Review { .. } => draw_review(frame, &app),
         })?;
 
-        // 4) Handle one key (≤50ms wait). Quit works on both screens.
         if event::poll(Duration::from_millis(50))? {
             if let Event::Key(key) = event::read()? {
                 if key.kind != KeyEventKind::Press {
@@ -254,11 +234,9 @@ async fn run_inner(
                             Screen::Review { ref applied, .. } => applied.clone(),
                             Screen::Live => None,
                         };
-                        // Quitting mid-race: abort the engine task and reap its
-                        // agent process groups + worktrees, or a `claude` agent
-                        // keeps billing after the TUI is gone (same footgun the
-                        // Ctrl-C handler guards). Safe: this is the only race in
-                        // the process.
+                        // Abort the engine and reap process groups + worktrees,
+                        // or a `claude` agent keeps billing after the TUI is
+                        // gone. Safe: this is the only race in the process.
                         if let Some(handle) = engine.take() {
                             handle.abort();
                             agon_core::cleanup::reap_all();
@@ -293,7 +271,7 @@ fn apply_event(app: &mut App, ev: RaceEvent) {
             );
         }
         RaceEvent::AgentFinished { agent, summary } => {
-            set(app, agent, RowKind::Judging, format!("{summary} — judging"));
+            set(app, agent, RowKind::Judging, format!("{summary} - judging"));
         }
         RaceEvent::Judged { agent, summary } => {
             // Infer the result from the judge's own wording for lane color.
@@ -372,8 +350,8 @@ fn handle_key(app: &mut App, code: KeyCode, repo: &Path) -> Result<Flow> {
     Ok(Flow::Continue)
 }
 
-/// Apply the selected contender's in-memory patch via `git apply -` (stdin) —
-/// no shared temp file, so nothing else can swap the bytes underneath us.
+/// Apply the selected patch via `git apply -` (stdin). No shared temp file,
+/// so nothing else can swap the bytes underneath us.
 fn apply_patch(repo: &Path, patch: &str) -> Result<()> {
     anyhow::ensure!(!patch.is_empty(), "this contender changed no files");
     crate::git_apply_stdin(repo, patch)
@@ -381,7 +359,7 @@ fn apply_patch(repo: &Path, patch: &str) -> Result<()> {
 
 // ---------------------------------------------------------------- rendering
 
-/// The branded top rule: wordmark + task + round + elapsed clock.
+/// Top bar: wordmark, task, round, elapsed.
 fn header_line(app: &App) -> Line<'static> {
     let mut spans = vec![
         Span::styled(
@@ -428,7 +406,6 @@ fn draw_live(frame: &mut ratatui::Frame, app: &App) {
         .live_rows
         .iter()
         .map(|(agent, row)| {
-            // glyph + color per phase; a live elapsed timer while running.
             let (glyph, color, tail) = match &row.kind {
                 RowKind::Note => ('·', theme::muted(), String::new()),
                 RowKind::Running(since) => (
@@ -489,8 +466,7 @@ fn draw_review(frame: &mut ratatui::Frame, app: &App) {
         .constraints([Constraint::Percentage(38), Constraint::Percentage(62)])
         .split(rows[0]);
 
-    // Left: the podium, selectable. Rank color = gold/silver/bronze; a small
-    // ✓/✗ badge carries the pass/fail so color isn't the only signal.
+    // ✓/✗ badge so color isn't the only pass/fail signal.
     let items: Vec<ListItem> = outcome
         .verdicts
         .iter()
@@ -543,7 +519,7 @@ fn draw_review(frame: &mut ratatui::Frame, app: &App) {
                     .border_style(Style::new().fg(theme::rail()))
                     .title(Span::styled(
                         format!(
-                            " full time — base {} · {} round(s) ",
+                            " full time - base {} · {} round(s) ",
                             &outcome.base[..12.min(outcome.base.len())],
                             app.rounds_run
                         ),
@@ -555,10 +531,9 @@ fn draw_review(frame: &mut ratatui::Frame, app: &App) {
         &mut state,
     );
 
-    // Right: the selected contender's diff (or its test evidence if no diff).
     let v = &outcome.verdicts[*selected];
     let (title, body) = if v.patch.is_empty() {
-        (" no diff — test/agent output ", v.test_tail.as_str())
+        (" no diff - test/agent output ", v.test_tail.as_str())
     } else {
         (" diff (↑/↓ select · d/u scroll) ", v.patch.as_str())
     };
@@ -585,12 +560,11 @@ fn draw_review(frame: &mut ratatui::Frame, app: &App) {
     .scroll((*diff_scroll, 0));
     frame.render_widget(body_widget, cols[1]);
 
-    // Footer: keys, confirmation prompt, errors.
     let footer = if *confirming {
         let warn = if v.score.green {
             format!(" apply {}'s patch to the repo? y/n ", v.agent)
         } else {
-            format!(" ⚠ {} is RED (tests failing) — apply anyway? y/n ", v.agent)
+            format!(" ⚠ {} is RED (tests failing) - apply anyway? y/n ", v.agent)
         };
         Paragraph::new(warn).style(
             Style::new()
@@ -694,10 +668,8 @@ mod tests {
     fn both_screens_render_without_panicking() {
         let mut app = sample_app();
         let mut term = Terminal::new(TestBackend::new(80, 24)).unwrap();
-        // Live screen (a running agent, a done agent, a note).
         term.draw(|f| draw_live(f, &app)).unwrap();
 
-        // Review screen (podium + diff pane + footer), incl. the confirm state.
         app.outcome = Some(sample_outcome());
         app.screen = Screen::Review {
             selected: 0,
@@ -708,7 +680,7 @@ mod tests {
         };
         term.draw(|f| draw_review(f, &app)).unwrap();
 
-        // Narrow terminal must not panic either (reflow safety).
+        // Narrow terminal must not panic (reflow).
         let mut small = Terminal::new(TestBackend::new(40, 12)).unwrap();
         small.draw(|f| draw_live(f, &app)).unwrap();
     }

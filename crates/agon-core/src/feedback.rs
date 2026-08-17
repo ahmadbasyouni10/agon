@@ -1,20 +1,14 @@
-//! Feedback between generations — the evolutionary pressure.
+//! Rematch prompts for later evolve rounds.
 //!
-//! A plain retry loop (Ralph-style) has a known weakness: one agent stubbornly
-//! re-attempting the same broken idea with no new information. Agon's answer
-//! is *selection with evidence*: every round after the first, agents receive
-//! the best attempt so far AND the exact test failure it still produces. Fresh
-//! context + hard evidence + competition — that's the whole loop thesis.
+//! A plain retry just tries the same idea again. After round 1 we hand agents
+//! the best patch so far plus the exact test failure it still produces.
 
 use crate::race::Verdict;
 
 /// Build the task text for round `round` (2+), given the best verdict so far.
 ///
-/// The winner's patch is quoted in a ```diff fence (models treat fenced diffs
-/// as ground truth to build on), and the failing test output is quoted raw —
-/// evidence beats description. If the best attempt changed nothing (all
-/// agents crashed in round 1), we fall back to just re-stating the task with
-/// the failure evidence we have.
+/// Winner's patch goes in a ```diff fence; failing test output is quoted raw.
+/// If the best attempt changed nothing, restate the task with whatever evidence we have.
 pub fn rematch_prompt(original_task: &str, best: &Verdict, round: u32) -> String {
     let mut prompt = format!(
         "{original_task}\n\n\

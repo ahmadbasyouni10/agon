@@ -1,10 +1,7 @@
-//! Persistent skill ratings — "which agent actually wins on YOUR codebase?"
+//! Per-repo Elo ratings: which agent actually wins on this codebase.
 //!
-//! The model is classic Elo, applied pairwise down the podium: the winner
-//! "beat" everyone ranked below it, second place beat everyone below it, and so
-//! on. Simple, battle-tested, and easy to reason about. A future upgrade to
-//! OpenSkill (Weng-Lin, tracks mu/sigma with better uncertainty handling) would
-//! slot in at `update_from_ranking` with the same signature.
+//! Pairwise down the podium: winner beat everyone below, second beat everyone
+//! below that, and so on. A later OpenSkill swap would go in `update_from_ranking`.
 
 use std::collections::BTreeMap;
 use std::path::Path;
@@ -13,8 +10,7 @@ use anyhow::{Context, Result};
 use serde::{Deserialize, Serialize};
 
 const STARTING_RATING: f64 = 1000.0;
-/// Elo K-factor: how hard one result moves a rating. 32 is the classic
-/// "responsive but not twitchy" chess value.
+/// Elo K-factor: how hard one result moves a rating. 32 is the usual chess value.
 const K: f64 = 32.0;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -34,19 +30,9 @@ impl Default for AgentRating {
     }
 }
 
-/// All ratings, scoped PER REPO. The whole pitch is "which model wins on YOUR
-/// codebase", so ratings from one repo must never bleed into another's — a
-/// model that's great at your Rust service tells you nothing about your Python
-/// scripts. The outer key is a repo identity (its canonical path); the inner
-/// map is that repo's agent → rating. BTreeMaps keep the JSON file and the
-/// leaderboard in a stable, diff-friendly order.
+/// Per-repo ratings so one codebase never bleeds into another.
 ///
-/// Concurrency: the update is load → modify → atomic-save (temp + rename), NOT
-/// locked. The atomic save means a reader never sees a half-written file, but
-/// two agon processes racing the SAME repo at once can still last-writer-wins
-/// away one race's rating delta. That's an accepted trade: ratings are a
-/// derived cache (a lost Elo nudge self-corrects over the next race), not user
-/// data worth a lockfile's stale-lock failure modes.
+/// Load-modify-atomic-save, no lockfile. A lost Elo nudge self-corrects; ratings are a cache, not user data.
 #[derive(Debug, Default, Serialize, Deserialize)]
 pub struct Store {
     #[serde(default)]
@@ -54,10 +40,8 @@ pub struct Store {
 }
 
 impl Store {
-    /// Load the store. A corrupt or OLD-FORMAT file resets to empty rather than
-    /// erroring — ratings are a derived cache, not user data, and a hard error
-    /// here would brick `agon race` over a throwaway file. (The pre-per-repo
-    /// flat format lands here and is discarded, which is the intended upgrade.)
+    /// Load the store. Corrupt or old-format files reset to empty rather than
+    /// error: ratings are a cache, and a hard error here would brick `agon race`.
     pub fn load(path: &Path) -> Result<Self> {
         if !path.exists() {
             return Ok(Self::default());
@@ -68,17 +52,14 @@ impl Store {
             Ok(store) => Ok(store),
             Err(_) => {
                 eprintln!(
-                    "(ratings file was an old/corrupt format — starting a fresh leaderboard)"
+                    "(ratings file was an old/corrupt format - starting a fresh leaderboard)"
                 );
                 Ok(Self::default())
             }
         }
     }
 
-    /// Write atomically: serialize to a temp file in the same directory, then
-    /// `rename` it over the target. Rename is atomic on the same filesystem, so
-    /// a concurrent reader (or a crash mid-write) never sees a half-written or
-    /// truncated ratings file — it sees either the old file or the new one.
+    /// Write atomically via temp file + rename so a reader never sees a half-written file.
     pub fn save(&self, path: &Path) -> Result<()> {
         if let Some(parent) = path.parent() {
             std::fs::create_dir_all(parent).ok();
@@ -89,18 +70,12 @@ impl Store {
         std::fs::rename(&tmp, path).with_context(|| format!("could not replace {}", path.display()))
     }
 
-    /// Record one race on `repo`: `ranked` is agent names, WINNER FIRST.
+    /// Record one race on `repo`. `ranked` is agent names, winner first.
     ///
-    /// Every ordered pair (i beats j for i < j) is an Elo match. Expected
-    /// score uses the logistic curve: an agent 400 points stronger is a 10:1
-    /// favorite; upsets therefore move ratings much harder than expected wins
-    /// — which is exactly why a local model beating claude on your repo would
-    /// show up fast. Callers must pass DEDUPED names (one entry per agent), or
-    /// an agent would play itself and corrupt its own rating.
+    /// Every pair (i beats j for i < j) is an Elo match. Pass deduped names or
+    /// an agent plays itself and corrupts its rating.
     pub fn update_from_ranking(&mut self, repo: &str, ranked: &[&str]) {
-        // Read all current ratings first, then apply updates from that frozen
-        // snapshot — updating in place mid-loop would let earlier pairs skew
-        // later ones within the same race.
+        // Snapshot ratings first so earlier pairs in this race don't skew later ones.
         let before: Vec<f64> = ranked
             .iter()
             .map(|name| self.entry(repo, name).rating)
@@ -110,7 +85,6 @@ impl Store {
         for i in 0..ranked.len() {
             for j in (i + 1)..ranked.len() {
                 let expected_i = 1.0 / (1.0 + 10f64.powf((before[j] - before[i]) / 400.0));
-                // i actually won this pair: score 1 for i, 0 for j.
                 delta[i] += K * (1.0 - expected_i);
                 delta[j] += K * (0.0 - (1.0 - expected_i));
             }
@@ -202,7 +176,7 @@ mod tests {
 
     #[test]
     fn ratings_are_isolated_per_repo() {
-        // The whole point: a race on repo A must not touch repo B's ratings.
+        // A race on repo A must not touch repo B's ratings.
         let mut store = Store::default();
         store.update_from_ranking("/repo/a", &["claude", "qwen"]);
         assert!(store.repos.contains_key("/repo/a"));
@@ -230,7 +204,7 @@ mod tests {
     fn corrupt_or_old_format_resets_instead_of_erroring() {
         let tmp = tempfile::tempdir().unwrap();
         let path = tmp.path().join("ratings.json");
-        // The OLD flat format {"agents": {...}} — must not hard-error.
+        // Old flat format {"agents": {...}} must not hard-error.
         std::fs::write(
             &path,
             r#"{"agents":{"claude":{"rating":1200,"races":5,"wins":4}}}"#,
