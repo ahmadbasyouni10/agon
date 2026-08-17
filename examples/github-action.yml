@@ -1,14 +1,9 @@
-# Example: race agents from GitHub Actions in YOUR repo.
-# Copy into .github/workflows/agon.yml.
+# Copy into YOUR repo as .github/workflows/agon.yml.
+# Not used by this repo (CI here runs `agon demo-race` with no models).
 #
-# This is not used by agon's own CI. This repo's CI runs `agon demo-race`
-# (no models) in .github/workflows/ci.yml.
-#
-# Needs a runner that already has `agon` plus the agent CLIs you name
-# (claude, ollama, ...). GitHub-hosted ubuntu does not. Use a self-hosted
-# runner, or install those tools in earlier steps. Agon strips
-# ANTHROPIC_API_KEY and OPENAI_API_KEY on purpose so a subscription CLI
-# cannot silently switch to pay-as-you-go.
+# The runner needs `agon` plus whatever agents you name. GitHub-hosted
+# ubuntu does not have those. Use a self-hosted runner, or install them
+# in earlier steps. Agon strips API keys from children on purpose.
 
 name: agon-race
 

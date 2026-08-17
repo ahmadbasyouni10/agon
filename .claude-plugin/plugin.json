@@ -1,6 +1,6 @@
 {
   "name": "agon",
-  "description": "Race AI coding agents on one task; your test suite picks the winner, losers feed the next generation. Bundles the /agon skill that drives the agon CLI.",
+  "description": "Race AI coding agents on one task; your tests pick the winner. Includes the /agon skill.",
   "version": "0.1.0",
   "author": {
     "name": "Ahmad Basyouni"

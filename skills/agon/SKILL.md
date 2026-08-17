@@ -51,12 +51,11 @@ build it yourself unless they ask.
 This is the point of /agon over the raw CLI: when the user says "now also
 handle X" or "that broke Y", craft the next race's task string yourself:
 include what the previous winner did and what must change. Keep tasks specific
-and testable; if no test captures the ask, offer to write one FIRST (a race is
-only as good as its judge).
+and testable. If nothing tests the ask, offer to write a test first.
 
 ## Other commands
 
 - `agon leaderboard`: skill ratings across all races on this machine.
-- `agon race --tui ...`: interactive full-screen cockpit; suggest the user
-  run this themselves in their terminal (don't launch it from a tool call).
+- `agon race --tui ...`: full-screen live view. Ask the user to run this
+  in their own terminal (don't launch it from a tool call).
 - History lives at `~/.agon/history.jsonl` (jq-able).
