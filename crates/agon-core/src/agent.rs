@@ -49,10 +49,10 @@ fn scrub_child_env(cmd: &mut Command) {
 pub enum AgentSpec {
     /// A free local model served by Ollama (e.g. `qwen3.5:9b`). The default.
     Local { model: String },
-    /// The official `claude` CLI (subscription auth).
-    Claude,
-    /// The official `codex` CLI (subscription auth).
-    Codex,
+    /// Official `claude` CLI. `model` is `--model` (None = whatever the CLI defaults to).
+    Claude { model: Option<String> },
+    /// Official `codex` CLI. `model` is `--model` (None = CLI default).
+    Codex { model: Option<String> },
     /// Any shell command. The task is appended as the last argument. This is
     /// how tests race deterministic "agents", and how users plug in anything
     /// we haven't wrapped yet.
@@ -87,12 +87,27 @@ impl AgentSpec {
                 command: command.to_string(),
             });
         }
+        if let Some(model) = s.strip_prefix("claude:") {
+            anyhow::ensure!(
+                !model.is_empty(),
+                "claude: needs a model (e.g. claude:sonnet)"
+            );
+            return Ok(Self::Claude {
+                model: Some(model.to_string()),
+            });
+        }
+        if let Some(model) = s.strip_prefix("codex:") {
+            anyhow::ensure!(!model.is_empty(), "codex: needs a model (e.g. codex:o3)");
+            return Ok(Self::Codex {
+                model: Some(model.to_string()),
+            });
+        }
         match s {
-            "claude" => Ok(Self::Claude),
-            "codex" => Ok(Self::Codex),
+            "claude" => Ok(Self::Claude { model: None }),
+            "codex" => Ok(Self::Codex { model: None }),
             other => anyhow::bail!(
-                "unknown agent '{other}' (expected claude, codex, ollama:<model>, \
-                 or custom:<name>=<command>)"
+                "unknown agent '{other}' (expected claude, claude:<model>, codex, \
+                 codex:<model>, ollama:<model>, or custom:<name>=<command>)"
             ),
         }
     }
@@ -101,8 +116,10 @@ impl AgentSpec {
     pub fn name(&self) -> String {
         match self {
             Self::Local { model } => format!("ollama:{model}"),
-            Self::Claude => "claude".to_string(),
-            Self::Codex => "codex".to_string(),
+            Self::Claude { model: None } => "claude".to_string(),
+            Self::Claude { model: Some(m) } => format!("claude:{m}"),
+            Self::Codex { model: None } => "codex".to_string(),
+            Self::Codex { model: Some(m) } => format!("codex:{m}"),
             Self::Custom { name, .. } => name.clone(),
             Self::Provider { name, .. } => name.clone(),
         }
@@ -270,7 +287,7 @@ pub async fn run(spec: &AgentSpec, task: &str, workdir: &Path, timeout: Duration
     let started = Instant::now();
     let result = match spec {
         AgentSpec::Local { model } => run_local(model, task, workdir, timeout).await,
-        AgentSpec::Claude => {
+        AgentSpec::Claude { model } => {
             // -p = print/headless mode; acceptEdits lets it write files without
             // an interactive permission prompt (it's editing a throwaway
             // worktree, not the user's checkout). --output-format json (only
@@ -281,14 +298,22 @@ pub async fn run(spec: &AgentSpec, task: &str, workdir: &Path, timeout: Duration
             } else {
                 ""
             };
+            let model_flag = model
+                .as_deref()
+                .map(|m| format!(" --model {}", shell_quote(m)))
+                .unwrap_or_default();
             let cmd = format!(
-                "claude -p --permission-mode acceptEdits{fmt} {}",
+                "claude -p --permission-mode acceptEdits{fmt}{model_flag} {}",
                 shell_quote(task)
             );
             run_cli(&cmd, workdir, timeout).await
         }
-        AgentSpec::Codex => {
-            let cmd = format!("codex exec --full-auto {}", shell_quote(task));
+        AgentSpec::Codex { model } => {
+            let model_flag = model
+                .as_deref()
+                .map(|m| format!(" --model {}", shell_quote(m)))
+                .unwrap_or_default();
+            let cmd = format!("codex exec --full-auto{model_flag} {}", shell_quote(task));
             run_cli(&cmd, workdir, timeout).await
         }
         AgentSpec::Custom { command, .. } => {
@@ -411,29 +436,125 @@ async fn run_cli(
     result
 }
 
-/// Run a local Ollama model: one chat turn, then apply its `<file>` blocks.
+/// Run a local Ollama model: one (or two) chat turns, then apply `<file>` blocks.
 ///
-/// This is deliberately the *simplest possible* local agent - no tools, no
-/// multi-turn loop. It reads the task (which should name the file to fix and
-/// include its current contents - see `local_prompt`), replies with whole
-/// files, and we write them. Good enough for small tasks; the multi-turn
-/// version is a later phase.
+/// This is a first-class racer, same worktree and judge as claude/codex. It has
+/// no shell tools; we snapshot the worktree into the prompt so the model can
+/// see the files it is supposed to edit. `--rounds` is how it iterates: the
+/// evolve loop feeds failing tests back, like a multi-turn session.
 async fn run_local(
     model: &str,
     task: &str,
     workdir: &Path,
     timeout: Duration,
 ) -> Result<(AttemptOutcome, String)> {
-    let prompt = local_prompt(task);
-    let reply = match tokio::time::timeout(timeout, crate::chat_once(model, &prompt)).await {
+    let snapshot = worktree_snapshot(workdir);
+    let prompt = local_prompt(task, &snapshot);
+    let deadline = Instant::now() + timeout;
+
+    let reply = match chat_until(deadline, model, &prompt).await {
         Err(_elapsed) => return Ok((AttemptOutcome::TimedOut, String::new())),
         Ok(reply) => reply?,
     };
 
-    let blocks = patch::parse_file_blocks(&reply)
-        .context("local model reply was not valid <file> blocks")?;
+    let blocks = match patch::parse_file_blocks(&reply) {
+        Ok(blocks) => blocks,
+        Err(err) => {
+            let retry = format!(
+                "Your previous reply was not valid file blocks ({err:#}).\n\
+                 Reply ONLY with one or more <file path=\"...\">...</file> blocks. No prose.\n\n\
+                 TASK:\n{task}\n{snapshot}"
+            );
+            let reply2 = match chat_until(deadline, model, &retry).await {
+                Err(_elapsed) => return Ok((AttemptOutcome::TimedOut, tail_of(&reply, 2000))),
+                Ok(r) => r.context("local model retry failed")?,
+            };
+            patch::parse_file_blocks(&reply2)
+                .context("local model reply was not valid <file> blocks")?
+        }
+    };
     patch::apply_file_blocks(workdir, &blocks)?;
     Ok((AttemptOutcome::Completed, tail_of(&reply, 2000)))
+}
+
+async fn chat_until(deadline: Instant, model: &str, prompt: &str) -> Result<Result<String>, ()> {
+    let left = deadline.saturating_duration_since(Instant::now());
+    if left.is_zero() {
+        return Err(());
+    }
+    match tokio::time::timeout(left, crate::chat_once(model, prompt)).await {
+        Err(_elapsed) => Err(()),
+        Ok(r) => Ok(r),
+    }
+}
+
+/// Text files in `workdir` the local model should see. Skips VCS/build dirs
+/// and binaries. Capped so a huge repo does not blow the context window.
+fn worktree_snapshot(workdir: &Path) -> String {
+    const MAX_TOTAL: usize = 80_000;
+    const MAX_FILE: usize = 24_000;
+    let mut files = Vec::new();
+    collect_source_files(workdir, workdir, &mut files);
+    files.sort();
+    let mut out = String::from("\n\nREPO SNAPSHOT (paths relative to the worktree):\n");
+    let mut used = 0usize;
+    let mut truncated = false;
+    for rel in files {
+        if used >= MAX_TOTAL {
+            truncated = true;
+            break;
+        }
+        let abs = workdir.join(&rel);
+        let Ok(bytes) = std::fs::read(&abs) else {
+            continue;
+        };
+        if bytes.contains(&0) || bytes.len() > MAX_FILE {
+            continue;
+        }
+        let Ok(text) = String::from_utf8(bytes) else {
+            continue;
+        };
+        let block = format!(
+            "\n<current path=\"{}\">\n{text}\n</current>\n",
+            rel.display()
+        );
+        if used + block.len() > MAX_TOTAL {
+            truncated = true;
+            break;
+        }
+        out.push_str(&block);
+        used += block.len();
+    }
+    if truncated {
+        out.push_str("\n[truncated: more files not shown]\n");
+    }
+    out
+}
+
+fn collect_source_files(root: &Path, dir: &Path, out: &mut Vec<std::path::PathBuf>) {
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let path = entry.path();
+        let name = entry.file_name();
+        let name = name.to_string_lossy();
+        if name.starts_with('.')
+            || matches!(
+                name.as_ref(),
+                "target" | "node_modules" | "dist" | "build" | "__pycache__" | "vendor"
+            )
+        {
+            continue;
+        }
+        if path.is_dir() {
+            collect_source_files(root, &path, out);
+        } else if path.is_file() {
+            if let Ok(rel) = path.strip_prefix(root) {
+                out.push(rel.to_path_buf());
+            }
+        }
+    }
 }
 
 /// The shared style contract every competitor receives with its task.
@@ -454,14 +575,14 @@ pub fn styled_task(task: &str) -> String {
 }
 
 /// The instruction wrapper that teaches a chat model the file-block protocol.
-fn local_prompt(task: &str) -> String {
+fn local_prompt(task: &str, snapshot: &str) -> String {
     format!(
         "You are a coding agent. Complete this task by rewriting whole files.\n\
          Reply ONLY with one or more blocks in exactly this format:\n\
          <file path=\"relative/path\">\n\
          ...complete new contents of that file...\n\
          </file>\n\
-         No explanations outside the blocks.\n\nTASK:\n{task}"
+         No explanations outside the blocks.\n\nTASK:\n{task}{snapshot}"
     )
 }
 
@@ -554,8 +675,26 @@ mod tests {
                 model: "qwen3.5:9b".into()
             }
         );
-        assert_eq!(AgentSpec::parse("claude").unwrap(), AgentSpec::Claude);
-        assert_eq!(AgentSpec::parse("codex").unwrap(), AgentSpec::Codex);
+        assert_eq!(
+            AgentSpec::parse("claude").unwrap(),
+            AgentSpec::Claude { model: None }
+        );
+        assert_eq!(
+            AgentSpec::parse("claude:sonnet").unwrap(),
+            AgentSpec::Claude {
+                model: Some("sonnet".into())
+            }
+        );
+        assert_eq!(
+            AgentSpec::parse("codex").unwrap(),
+            AgentSpec::Codex { model: None }
+        );
+        assert_eq!(
+            AgentSpec::parse("codex:o3").unwrap(),
+            AgentSpec::Codex {
+                model: Some("o3".into())
+            }
+        );
         assert_eq!(
             AgentSpec::parse("custom:fixer=./fix.sh").unwrap(),
             AgentSpec::Custom {
@@ -570,7 +709,7 @@ mod tests {
     fn personas_shape_name_and_task() {
         let surgical = builtin_persona("surgical").unwrap();
         let c = Contender {
-            spec: AgentSpec::Claude,
+            spec: AgentSpec::Claude { model: None },
             persona: Some(surgical),
         };
         // Distinct display name so it can compete with other personas.
@@ -581,7 +720,7 @@ mod tests {
         assert!(task.trim_end().ends_with("fix the bug"));
 
         // A plain contender is unchanged.
-        let plain = Contender::plain(AgentSpec::Claude);
+        let plain = Contender::plain(AgentSpec::Claude { model: None });
         assert_eq!(plain.name(), "claude");
         assert_eq!(plain.task("fix the bug"), "fix the bug");
 
@@ -670,5 +809,22 @@ mod tests {
         assert!(is_sensitive_env_var("GH_TOKEN"));
         assert!(!is_sensitive_env_var("HOME"));
         assert!(!is_sensitive_env_var("STRIPE_TOKEN_PUBLIC"));
+    }
+
+    #[test]
+    fn worktree_snapshot_includes_text_and_skips_noise() {
+        let tmp = tempfile::tempdir().unwrap();
+        std::fs::write(tmp.path().join("hello.txt"), "hi\n").unwrap();
+        std::fs::create_dir(tmp.path().join("target")).unwrap();
+        std::fs::write(tmp.path().join("target").join("junk"), "nope\n").unwrap();
+        std::fs::create_dir(tmp.path().join(".git")).unwrap();
+        std::fs::write(tmp.path().join(".git").join("config"), "secret\n").unwrap();
+        std::fs::write(tmp.path().join("blob.bin"), [0u8, 1, 2, 0]).unwrap();
+        let snap = worktree_snapshot(tmp.path());
+        assert!(snap.contains("hello.txt"), "source file missing");
+        assert!(snap.contains("hi"));
+        assert!(!snap.contains("junk"), "build dir leaked");
+        assert!(!snap.contains("secret"), ".git leaked");
+        assert!(!snap.contains("blob.bin"));
     }
 }

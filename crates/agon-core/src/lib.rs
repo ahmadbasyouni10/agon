@@ -2,7 +2,7 @@ pub mod agent;
 pub mod bench;
 pub mod cleanup;
 pub mod evolve;
-// Contributor exercises, feature-gated so the default build has no unimplemented code.
+// Small copies of a few engine functions, for reading without the rest of the file.
 #[cfg(feature = "exercises")]
 pub mod exercises;
 pub mod feedback;
